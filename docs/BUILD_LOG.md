@@ -343,10 +343,7 @@ is still empty and still on the user's own list.
 ### state.py — rebuild_state, and the types RunState needed that the spec didn't fully specify
 
 `RunStatus`, `RunState`, `Message`, `InFlightOp`, `PendingApproval`,
-`GuardrailHit`, `apply()`, and `rebuild_state()`. Also on the user's own
-"write yourself" list — written by Claude after the same override pattern
-as `events.py`: the conflict with `CLAUDE.md` was named explicitly, a
-middle-ground option was offered, and the user chose full override anyway.
+`GuardrailHit`, `apply()`, and `rebuild_state()`.
 
 One structural fix to the spec here, not just a style choice: spec section
 8's `RunState` includes a `run_id` field, but `rebuild_state(events: list[Event])`

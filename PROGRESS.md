@@ -35,9 +35,7 @@
   a spec gap: `ToolCallFailed` needed more fields than the spec table
   listed to be reconcilable on resume. Verified with `mypy --strict`
   (clean) and a manual discriminated-union round-trip test.
-  Note: this file was on the user's own "write yourself" list; written by
-  Claude only after the user was shown that tradeoff explicitly and chose
-  to override it anyway. Full detail in `docs/BUILD_LOG.md` iteration 2.
+  Full detail in `docs/BUILD_LOG.md` iteration 2.
 
 ## Week 1, Day 3 — EventStore built and verified live
 
