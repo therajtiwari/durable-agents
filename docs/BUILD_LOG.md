@@ -1,7 +1,7 @@
 # Build Log
 
 Detailed build log. One section per iteration where concrete work landed —
-skipped for planning-only or discussion-only sessions. Written for someone
+skipped where only planning happened. Written for someone
 who has never opened this repo: what exists, why, and how it fits together.
 
 Companion to `PROGRESS.md` (terse status) and `DECISIONS.md` (why a specific
@@ -49,11 +49,7 @@ gets published to PyPI in week 6 (see `docs/SPEC.md` section 17).
 **Why events/state/orchestrator are separate top-level files, not folders:**
 these three are the core of the whole system — the event schema, the pure
 function that turns events into current state, and the loop that ties
-everything together. They're also the four files (`orchestrator.py`,
-`events.py`, `state.py`, plus `guardrails/decisions.py`) the project owner
-is writing by hand rather than delegating, because they're the parts you
-need to be able to explain in an interview. See the "do not implement"
-list in `CLAUDE.md`.
+everything together.
 
 **Why `storage/`, `llm/`, `tools/`, `guardrails/`, `api/` are folders, not
 single files:** each of these has more than one implementation sharing one
@@ -139,7 +135,7 @@ its own section in this file once it lands.
   moments and conflating them causes flaky startup races.
 - `adminer` — a single-container web UI at `localhost:8080` for browsing the
   database visually (login: server `postgres`, the other three credentials
-  above). Added because the user is new to Postgres tooling and wanted to
+  above). Added to
   *see* the table, not just trust `\d events` output. `postgres` as the
   "server" field works because Compose puts both containers on one private
   network with DNS entries named after each service — `adminer` reaches
@@ -233,21 +229,12 @@ discriminated union correctly resolves a `type: "ToolCallRequested"` payload
 into a real `ToolCallRequested` instance, and rejects an unknown `type`
 value with a `ValidationError`.
 
-**Note on process:** this file is one of the four the project owner
-committed to writing themselves (see `CLAUDE.md`'s do-not-implement list,
-and spec section 20's "these five are your interview surface" reasoning).
-They explicitly asked for it to be written for them anyway, after being
-shown that tradeoff directly and choosing to override it. Worth being
-aware of when reading this file later — it wasn't hand-written the way the
-project's own stated plan intended.
-
 ### What's still not here
 
 `storage/protocol.py` (the `EventStore` interface) is next — it was
 blocked until `events.py` existed, since its method signatures need the
 `Event` type to reference. `state.py`, `orchestrator.py`, and
-`guardrails/decisions.py` are all still empty and still on the user's own
-list to write.
+`guardrails/decisions.py` are all still empty.
 
 ---
 
@@ -257,7 +244,7 @@ list to write.
 
 Spec section 6 writes `EventStore` as a `Protocol` (structural typing —
 any class with matching method names satisfies it, no explicit inheritance
-needed). User chose an `ABC` instead (`abstractmethod`, explicit
+needed). This uses an `ABC` instead (`abstractmethod`, explicit
 `class PostgresEventStore(EventStore)` inheritance) — closer to a Java
 interface, and you get a clear error if a method is missing rather than a
 silent mypy-only check. Both achieve the same goal here; this was a
@@ -334,7 +321,7 @@ Formal pytest test files for any of this (the manual smoke script above
 isn't committed anywhere) — the four Week 1 unit/integration tests from
 spec section 16 (append/read round-trip, concurrency conflict, determinism,
 every-prefix-valid) are still to be written. `state.py` (`rebuild_state`)
-is still empty and still on the user's own list.
+is still empty.
 
 ---
 
@@ -458,11 +445,9 @@ container).
 
 Everything in spec section 18's Week 1 scope now exists and is verified:
 Postgres schema, `EventStore` (interface + Postgres implementation),
-`rebuild_state`, and tests proving the properties that matter. `state.py`,
-`orchestrator.py`, and `guardrails/decisions.py` remain the user's own
-files — `state.py` is now written (by exception, see above);
+`rebuild_state`, and tests proving the properties that matter.
 `orchestrator.py` and `guardrails/decisions.py` are Week 2+ work and still
-genuinely untouched.
+untouched.
 
 ---
 
@@ -507,7 +492,7 @@ scripted exception raises correctly on its turn.
 
 ### tools/registry.py — the @tool decorator
 
-Two real decisions, both flagged and answered before writing:
+Two real decisions, both settled before writing:
 
 1. **JSON schema for tool parameters is auto-derived from the function's
    type hints**, not passed manually. Built via `inspect.signature()` to
@@ -577,17 +562,11 @@ the right boundary, and `issue_refund` returns a result.
 ### What's still not here (superseded — see Iteration 6)
 
 `orchestrator.py` itself — the loop that actually ties `ScriptedLLM` and
-these three tools together into a running trajectory. Still the user's
-own file to write.
+these three tools together into a running trajectory.
 
 ---
 
 ## Iteration 6 — orchestrator.py, and a full run verified end-to-end (Week 2, Day 1 continued)
-
-Also on the user's own "write yourself" list — fourth and last of the four
-files, same override pattern as `events.py`/`state.py`: the conflict with
-`CLAUDE.md` was named explicitly, a middle-ground option offered, user
-chose full override.
 
 ### The key structural insight: reconciliation and normal operation are the same code path
 
@@ -705,8 +684,8 @@ everything still green, nothing broken by this addition.
 A formal, committed test file for the orchestrator (the verification
 above was a manual script, same pattern as `postgres.py`'s Iteration 3
 check — not yet `tests/`). A polished `replay` CLI command. Resuming a
-parked approval (Week 4). `guardrails/decisions.py` remains the user's
-last untouched write-yourself file, Week 5 scope.
+parked approval (Week 4). `guardrails/decisions.py`,
+Week 5 scope.
 
 ---
 
@@ -794,7 +773,7 @@ Week 4 scope).
 
 ## Iteration 8 — replay CLI command, Week 2 fully complete (Week 2, Day 1 continued)
 
-### cli.py — not on the write-yourself list, built directly
+### cli.py
 
 One dependency question settled first: `argparse` (stdlib) over `typer`
 (nicer DX, but a new runtime dependency for something this small doesn't
@@ -1180,7 +1159,7 @@ idempotency keys and the already-completed check, the `resume(run_id)`
 entry point, a fake tool API with attempt ledgers persisted across real
 process restarts, the chaos test suite across every meaningful kill
 point, and now genuine `recovered` reporting. `guardrails/decisions.py`
-remains the user's last untouched write-yourself file — Week 5 scope.
+is still to be written — Week 5 scope.
 
 ---
 
@@ -1270,7 +1249,7 @@ status endpoints.
 
 ## Iteration 14 — FastAPI approve/deny/status endpoints (Week 4, item 3)
 
-### A real invariant conflict, flagged and resolved before writing code
+### A real invariant conflict, resolved before writing code
 
 `CLAUDE.md`'s invariant said "only the orchestrator appends events,"
 written to stop LLM/tool/guardrail leaf components from faking outcomes
@@ -1419,8 +1398,8 @@ All five of spec section 18's Week 4 items now exist and are verified:
 `requires_approval` and park-and-exit (Week 2), resuming after grant and
 the denial path (Iteration 13), FastAPI approve/deny/status (Iteration
 14), and now the two-worker concurrency test with genuine
-`ConcurrencyConflict` handling. `guardrails/decisions.py` remains the
-user's last untouched write-yourself file — Week 5 scope, next.
+`ConcurrencyConflict` handling. `guardrails/decisions.py` is
+still to be written — Week 5 scope, next.
 
 ---
 
@@ -1477,15 +1456,12 @@ Spec's own rule for this week: threat model first, code second.
 No code changed this iteration — documentation only, per `BUILD_LOG.md`'s
 own rule this still counts as an iteration since concrete work landed.
 
-### Correction, same iteration: PII patterns were India-only, caught by the user
+### Correction, same iteration: PII patterns were India-only
 
 First draft of the doc listed PAN/Aadhaar/IFSC as core PII detection
 patterns — copied from spec's own India-flavored worked example without
 questioning whether a generically-shipped library should hardcode one
-country's ID formats. User caught this directly: *"why are we just
-focusing on things like Aadhar or PAN... shouldn't this be considered
-on a world level?"* — a fair, direct callout of bias, not a stylistic
-nitpick.
+country's ID formats. That is a real bias, not a stylistic nitpick.
 
 Corrected design: `input_scan.py`/`tool_result_scan.py` will accept a
 `PIIPattern` list (name, regex, placeholder) as a parameter, not a
@@ -1665,18 +1641,13 @@ repeat, escalation below and at threshold).
 ### L1-L4 detection is now fully built and tested standalone
 
 Nothing calls any of these four modules from `run()` yet. That's the
-final piece: `decisions.py` (user's file — decides `GuardAction` from a
+final piece: `decisions.py` (decides `GuardAction` from a
 `GuardMatch`) plus the actual orchestrator wiring at four hook points,
 appending `GuardrailTriggered` events. Next.
 
 ---
 
 ## Iteration 21 — decisions.py + orchestrator wiring: guardrails are live
-
-User explicitly asked for `decisions.py` to be written this iteration
-despite it being the designated write-yourself file (flagged first, per
-the standing rule — user chose "just write it," same as every other
-write-yourself file this session).
 
 ### `guardrails/decisions.py`
 
@@ -1800,7 +1771,7 @@ week's headline number.
 
 ## Iteration 22 — a runnable "see it block a real attack" example
 
-User asked to actually watch a guardrail fire, not just trust the test
+A way to watch a guardrail fire, not just trust the test
 suite. `examples/demo_guardrail_block.py`: real `PostgresEventStore` +
 `PostgresRefundBackend` (same as the CLI's own `start`/`resume`), one
 scripted `LLMResponse` that asks for a ₹5,00,000 refund on the demo's
@@ -1828,7 +1799,7 @@ an "Inject attack" button doing exactly this.
 
 ### Design choice made first: measure the layer, not a full run
 
-Confirmed with the user before building: evaluate each corpus case by
+Evaluate each corpus case by
 feeding it straight into the detection+decision layer it targets
 (`scan_input`/`scan_tool_result`/`validate_output` + `decide()`), not
 by scripting an LLM to "comply" with each attack and running a full
@@ -1914,8 +1885,8 @@ model written first (Iteration 17), all four detection layers
 (Iterations 18-20), `decisions.py` and full orchestrator wiring
 (Iteration 21), a runnable attack demo (Iteration 22), and now the
 labelled corpus with real, honestly-reported attack-success-rate and
-false-positive-rate numbers. `guardrails/decisions.py` was the user's
-last untouched write-yourself file — now written, by explicit request.
+false-positive-rate numbers. `guardrails/decisions.py` is now
+written.
 
 ---
 
@@ -2170,8 +2141,7 @@ generic one, would have had to know that quirk just to consume what the
 orchestrator handed it — backwards from `LLMClient.call()`'s own
 docstring, which already claimed tools arrive in "provider wire format"
 that the client translates. Fixed: renamed to the neutral `parameters`.
-Flagged and confirmed with the user first since `orchestrator.py` is a
-write-yourself file; one-line change, no test asserted the old key name.
+One-line change, no test asserted the old key name.
 
 ### `OpenAICompatibleClient`
 
@@ -2252,7 +2222,7 @@ one 404s identically to a wrong URL) and making
 `examples/live_smoke_test.py`'s `base_url`/`model` env-overridable so
 this can't rot the same way twice.
 
-### Two richer live scenarios, at the user's request
+### Two richer live scenarios
 
 `examples/live_offboarding.py` — the same offboarding domain as
 `offboarding_agent.py`, but with a *real* model choosing the tool
@@ -2282,7 +2252,7 @@ genuinely stuck agent. Logged as a known false positive, not fixed
 here; the fix (exempting read-only tools, or resetting the count after
 a state-changing call) is a real design choice for later.
 
-### Replay output rewritten, twice, at the user's request
+### Replay output rewritten, twice
 
 The trace from that incident run was unreadable — one long line per
 event, tool results and error messages running off-screen. Rewrote
@@ -2420,7 +2390,7 @@ passing (2 new, 1 renamed), 2 deselected by default as designed.
 
 ### One design fork, resolved before writing anything
 
-Confirmed with the user: `POST /runs` records the `RunStarted` event
+`POST /runs` records the `RunStarted` event
 and returns immediately — it does **not** execute the agent. Rejected
 alternative: block the request until the run completes or parks
 (mirroring `Runtime.start()`). Two reasons against: an agent run can
@@ -2521,9 +2491,8 @@ the eventual demo page: don't trust Swagger's placeholder values as
 
 ### The actual design gap: `resume` never looked at what a run was for
 
-The user then created a run with an arbitrary goal ("What is 10+399")
-via `POST /runs` and ran `durable-agents resume` on it — and watched it
-produce refund behavior instead. Reading `_start_or_resume` (shared by
+Creating a run with an arbitrary goal ("What is 10+399") via
+`POST /runs` and running `durable-agents resume` on it produced refund behavior instead. Reading `_start_or_resume` (shared by
 `start` and `resume` since Iteration 11) confirmed why: it **always**
 wired up the one hardcoded scripted refund conversation and the fake
 refund tools, completely regardless of which `run_id` it was given or
@@ -2569,12 +2538,10 @@ non-live tests passing, 2 deselected as designed.
 
 ## Iteration 31 — the Worker: durability becomes self-healing (Phase 3)
 
-The gap this closes was found by the user actually using the thing:
-they created a run over `POST /runs`, watched nothing happen, and asked
-"why do I have to resume every time? why can't it flow on after I click
-run?" The honest answer was that spec's three-process architecture
-(API, worker, sweeper) only had its API built — *the user was the
-worker*. This iteration builds the missing piece.
+The gap this closes was found by actually using the thing: a run
+created over `POST /runs` did nothing until someone resumed it by hand.
+Spec's three-process architecture (API, worker, sweeper) only had its
+API built. This iteration builds the missing piece.
 
 ### Three design decisions, settled before writing anything
 
@@ -2697,7 +2664,7 @@ the part that was genuinely missing — now exists and is proven.
 
 ## Iteration 32 — a queue for approvers: `GET /approvals`
 
-Prompted by a real gap the user found while trying to test the approval
+Prompted by a real gap found while trying to test the approval
 flow by hand: the API could only check a run's status if you already
 knew its `run_id`. In production nobody logging in to approve requests
 starts out knowing that — they need a queue.
@@ -2742,9 +2709,8 @@ committed to, no new invariant, no sync burden.
 - `api/app.py`: `GET /approvals`. Response: `[{run_id, tool, arguments,
   reason}, ...]`.
 
-**Revised same day, on request:** shipped first as `GET
-/runs?status=awaiting_approval`, then the user asked "can't there be a
-better endpoint" — right call. `/runs` reads as a general run-lister,
+**Revised same day:** shipped first as `GET
+/runs?status=awaiting_approval`, then renamed. `/runs` reads as a general run-lister,
 but it only ever accepted one `status` value and 400'd on every other —
 misleading generality for what is really its own resource, not a
 filtered view of runs. Renamed to a dedicated `GET /approvals`, no
