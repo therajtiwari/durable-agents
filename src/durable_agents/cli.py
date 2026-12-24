@@ -2,12 +2,12 @@ import argparse
 import asyncio
 import os
 import sys
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 from durable_agents.orchestrator import Orchestrator
 from durable_agents.replay_view import Style, render, should_use_colour
-from durable_agents.state import rebuild_state
+from durable_agents.state import RunState, rebuild_state
 from durable_agents.storage.postgres import PostgresEventStore
 from durable_agents.storage.schema import create_schema
 
@@ -26,6 +26,8 @@ from durable_agents.storage.schema import create_schema
 # being part of the package.
 
 DEFAULT_DSN = "postgresql://durable_agents:durable_agents@localhost:5432/durable_agents"
+
+_SECRET_PARAMS = frozenset({"password", "sslpassword"})
 
 
 def redact_dsn(dsn: str) -> str:
@@ -53,14 +55,25 @@ def redact_dsn(dsn: str) -> str:
     if not parts.netloc:
         return dsn.rsplit("@", 1)[-1] if "@" in dsn else dsn
 
+    # A password is also accepted as a query parameter.
+    query = parts.query
+    if any(key.lower() in _SECRET_PARAMS for key, _ in parse_qsl(query, keep_blank_values=True)):
+        query = urlencode(
+            [
+                (key, "***" if key.lower() in _SECRET_PARAMS else value)
+                for key, value in parse_qsl(query, keep_blank_values=True)
+            ],
+            safe="*/",
+        )
+
     if parts.password is None:
-        return dsn
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
     host = parts.hostname or ""
     if parts.port:
         host = f"{host}:{parts.port}"
     userinfo = f"{parts.username}:***@" if parts.username else "***@"
-    return urlunsplit((parts.scheme, f"{userinfo}{host}", parts.path, parts.query, parts.fragment))
+    return urlunsplit((parts.scheme, f"{userinfo}{host}", parts.path, query, parts.fragment))
 
 
 
@@ -74,6 +87,17 @@ async def _replay(run_id: UUID, dsn: str, *, colour: bool | None, show_thinking:
 
     style = Style.enabled() if should_use_colour(colour) else Style()
     print(render(run_id, events, rebuild_state(events), style, show_thinking))
+
+
+def _tool_needed(state: RunState) -> str | None:
+    """A tool this run is waiting on or has used, if there is one."""
+
+    if state.in_flight is not None and state.in_flight.tool is not None:
+        return state.in_flight.tool
+    for message in reversed(state.messages):
+        if message.tool_calls:
+            return message.tool_calls[-1].name
+    return None
 
 
 async def _resume(run_id: UUID, dsn: str) -> None:
@@ -110,6 +134,18 @@ async def _resume(run_id: UUID, dsn: str) -> None:
     model = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 
     store = await PostgresEventStore.connect(dsn)
+    state = rebuild_state(await store.read(run_id))
+    if state.status == "not_started":
+        print(f"No events found for run {run_id}")
+        sys.exit(1)
+    needed = _tool_needed(state)
+    if needed is not None and state.status not in ("completed", "failed"):
+        # Going ahead would record "unknown tool" in a log that cannot be
+        # corrected, telling the model its own tools do not exist.
+        print(f"Run {run_id} uses the tool '{needed}', and this command has no tools.")
+        print("Resume it from a script or Worker whose Runtime registers that tool.")
+        sys.exit(1)
+
     llm = OpenAICompatibleClient(base_url=base_url, model=model, api_key=api_key)
     try:
         orchestrator = Orchestrator(store=store, llm=llm, tools={})

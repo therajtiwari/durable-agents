@@ -1,18 +1,17 @@
 import json
+from collections.abc import Sequence
 from uuid import UUID
 
 import asyncpg
-from pydantic import TypeAdapter
 
 from durable_agents.events import ApprovalRequested, Event
+from durable_agents.storage.codec import event_to_payload, payload_to_event
 from durable_agents.storage.protocol import (
     NO_WORKER_HOLDING_EVENT_TYPES,
     TERMINAL_OR_PARKED_EVENT_TYPES,
     ConcurrencyConflict,
     EventStore,
 )
-
-_event_adapter: TypeAdapter[Event] = TypeAdapter(Event)
 
 
 class PostgresEventStore(EventStore):
@@ -25,22 +24,32 @@ class PostgresEventStore(EventStore):
         return cls(pool)
 
     async def append(self, run_id: UUID, expected_seq: int, event: Event) -> None:
-        payload = event.model_dump(mode="json", exclude={"seq", "created_at", "type"})
+        await self.append_many(run_id, expected_seq, [event])
+
+    async def append_many(self, run_id: UUID, expected_seq: int, events: Sequence[Event]) -> None:
+        rows = [
+            (
+                run_id,
+                expected_seq + offset,
+                event.type,
+                json.dumps(event_to_payload(event)),
+                event.created_at,
+            )
+            for offset, event in enumerate(events)
+        ]
         try:
-            await self._pool.execute(
+            # executemany is atomic in asyncpg: it runs in one implicit
+            # transaction, so a conflict on any row leaves none behind.
+            await self._pool.executemany(
                 """
                 INSERT INTO events (run_id, seq, type, payload, created_at)
                 VALUES ($1, $2, $3, $4::jsonb, $5)
                 """,
-                run_id,
-                expected_seq,
-                event.type,
-                json.dumps(payload),
-                event.created_at,
+                rows,
             )
         except asyncpg.UniqueViolationError as exc:
             raise ConcurrencyConflict(
-                f"seq {expected_seq} already exists for run {run_id}"
+                f"seq {expected_seq} (or one following it) already exists for run {run_id}"
             ) from exc
 
     async def read(self, run_id: UUID) -> list[Event]:
@@ -68,8 +77,12 @@ class PostgresEventStore(EventStore):
         if limit <= 0:
             return []
 
-        # DISTINCT ON (run_id) ... ORDER BY run_id, seq DESC gives the
-        # newest event per run using the (run_id, seq) primary key index.
+        # Narrows to unfinished runs first, from the two partial indexes
+        # in schema.sql, and only then looks up each one's newest event.
+        # Finished runs are nearly the whole table in a system that has
+        # been up for a while, and this runs on every poll. The type
+        # names are literals, not a parameter, because Postgres matches a
+        # partial index against the query text.
         #
         # Note this compares the app-set created_at against the database
         # clock (now()). Clock skew between an application host and the
@@ -78,19 +91,27 @@ class PostgresEventStore(EventStore):
         # worth knowing before tightening the threshold.
         rows = await self._pool.fetch(
             """
-            WITH latest AS (
-                SELECT DISTINCT ON (run_id) run_id, type, created_at
+            SELECT started.run_id
+            FROM events started
+            CROSS JOIN LATERAL (
+                SELECT type, created_at
                 FROM events
-                ORDER BY run_id, seq DESC
-            )
-            SELECT run_id
-            FROM latest
-            WHERE type <> ALL($1::text[])
-              AND (
-                  type = ANY($2::text[])
-                  OR created_at < now() - make_interval(secs => $3)
+                WHERE run_id = started.run_id
+                ORDER BY seq DESC
+                LIMIT 1
+            ) latest
+            WHERE started.seq = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM events ended
+                  WHERE ended.run_id = started.run_id
+                    AND ended.type IN ('RunCompleted', 'RunFailed')
               )
-            ORDER BY created_at
+              AND latest.type <> ALL($1::text[])
+              AND (
+                  latest.type = ANY($2::text[])
+                  OR latest.created_at < now() - make_interval(secs => $3)
+              )
+            ORDER BY latest.created_at
             LIMIT $4
             """,
             list(TERMINAL_OR_PARKED_EVENT_TYPES),
@@ -106,19 +127,17 @@ class PostgresEventStore(EventStore):
         if limit <= 0:
             return []
 
-        # Same DISTINCT ON trick as find_resumable_runs: newest row per
-        # run_id off the (run_id, seq) primary key index, then keep only
-        # the ones whose newest row actually is ApprovalRequested.
+        # An ApprovalRequested with nothing after it: found from the
+        # partial index on type, then checked against the primary key.
         rows = await self._pool.fetch(
             """
-            WITH latest AS (
-                SELECT DISTINCT ON (run_id) run_id, seq, type, payload, created_at
-                FROM events
-                ORDER BY run_id, seq DESC
-            )
             SELECT run_id, seq, type, payload, created_at
-            FROM latest
+            FROM events asked
             WHERE type = 'ApprovalRequested'
+              AND NOT EXISTS (
+                  SELECT 1 FROM events later
+                  WHERE later.run_id = asked.run_id AND later.seq > asked.seq
+              )
             ORDER BY created_at
             LIMIT $1
             """,
@@ -133,11 +152,9 @@ class PostgresEventStore(EventStore):
 
     @staticmethod
     def _row_to_event(row: asyncpg.Record) -> Event:
-        payload = json.loads(row["payload"])
-        merged = {
-            **payload,
-            "seq": row["seq"],
-            "type": row["type"],
-            "created_at": row["created_at"],
-        }
-        return _event_adapter.validate_python(merged)
+        return payload_to_event(
+            json.loads(row["payload"]),
+            seq=row["seq"],
+            type=row["type"],
+            created_at=row["created_at"],
+        )

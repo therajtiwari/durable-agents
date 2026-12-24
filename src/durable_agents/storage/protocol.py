@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from uuid import UUID
 
 from durable_agents.events import ApprovalRequested, Event
@@ -31,6 +32,23 @@ class EventStore(ABC):
     async def append(self, run_id: UUID, expected_seq: int, event: Event) -> None:
         """Append event at expected_seq. Raises ConcurrencyConflict if taken."""
         raise NotImplementedError
+
+    async def append_many(self, run_id: UUID, expected_seq: int, events: Sequence[Event]) -> None:
+        """Append consecutive events starting at expected_seq, all or none.
+
+        Raises ConcurrencyConflict if any of those seqs is taken. A
+        decision often records several events (guardrail hits, then what
+        was done about them), and they are only true together: writing
+        the tail of a sequence whose head lost a race would record a
+        conclusion drawn from a log that no longer exists.
+
+        This default stops at the first conflict, which prevents that,
+        but a crash can still leave a partial sequence. Override it with
+        a real transaction where the backend has one.
+        """
+
+        for offset, event in enumerate(events):
+            await self.append(run_id, expected_seq + offset, event)
 
     @abstractmethod
     async def read(self, run_id: UUID) -> list[Event]:

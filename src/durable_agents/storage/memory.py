@@ -1,7 +1,9 @@
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from uuid import UUID
 
 from durable_agents.events import ApprovalRequested, Event
+from durable_agents.storage.codec import event_to_payload, payload_to_event
 from durable_agents.storage.protocol import (
     NO_WORKER_HOLDING_EVENT_TYPES as _NO_WORKER_HOLDING,
 )
@@ -33,13 +35,27 @@ class InMemoryEventStore(EventStore):
         self._events: dict[UUID, list[Event]] = {}
 
     async def append(self, run_id: UUID, expected_seq: int, event: Event) -> None:
-        events = self._events.setdefault(run_id, [])
-        if expected_seq != len(events):
+        await self.append_many(run_id, expected_seq, [event])
+
+    async def append_many(self, run_id: UUID, expected_seq: int, events: Sequence[Event]) -> None:
+        log = self._events.setdefault(run_id, [])
+        if expected_seq != len(log):
             raise ConcurrencyConflict(
                 f"seq {expected_seq} already taken for run {run_id} "
-                f"(log is at seq {len(events)})"
+                f"(log is at seq {len(log)})"
             )
-        events.append(event)
+        # Through the same encoding Postgres uses, so a value that would
+        # not survive a real database does not appear to here, and so the
+        # log shares no mutable object with whoever built the event.
+        log.extend(
+            payload_to_event(
+                event_to_payload(event),
+                seq=expected_seq + offset,
+                type=event.type,
+                created_at=event.created_at,
+            )
+            for offset, event in enumerate(events)
+        )
 
     async def read(self, run_id: UUID) -> list[Event]:
         return list(self._events.get(run_id, []))

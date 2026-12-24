@@ -46,7 +46,15 @@ detection on what the model produced.
 
 **L4** — loop detection (same side-effecting tool and arguments repeatedly) and
 escalation (enough guardrail hits in one run forces human approval regardless of
-the tool's own setting).
+the tool's own setting). In the default profile, PII and schema hits do not count
+towards escalation, because a healthy run produces them.
+
+**Placeholders** — PII is replaced with a placeholder such as `<EMAIL_1>` in
+everything the model sees. One placeholder stands for one value for the whole run.
+When the model uses it in a tool call or an answer, the real value is put back.
+An injected instruction can therefore still make the model pass a real value to a
+registered tool. Caps, approvals and the choice of tools limit that. Redaction
+protects the data from the provider, not from your tools.
 
 PII patterns and policy caps are both parameters, not constants. The defaults
 are locale-neutral — Luhn-checked card numbers, email, IBAN, international phone
@@ -63,13 +71,16 @@ are locale-neutral — Luhn-checked card numbers, email, IBAN, international pho
 | `strict` | on | on | any match → `ESCALATE`, escalate after 1 hit |
 
 Deterministic checks — schema, allowlist, caps, loop detection — have no false
-positives by construction, so they run everywhere except `off`. Injection
+positives by construction, so they run everywhere except `off`. PII detection is
+pattern matching and can be wrong. Cards need a valid prefix and checksum, IBANs
+need a valid checksum, and phone numbers have only their shape. Injection
 pattern matching has a measured false-positive cost, so it is opted into by
 name.
 
 A schema violation is returned to the model as a tool result rather than ending
-the run, so it can correct itself. An unregistered tool, an exceeded cap, or a
-real loop still ends the run.
+the run, so it can correct itself. So is a call to an unregistered tool. An
+exceeded cap or a real loop ends the run. `REDACT` on an injection match removes
+the matched text from what the model sees.
 
 `financial_v1` is a legacy alias for `standard`, kept for older event logs.
 
@@ -112,6 +123,7 @@ around the match, not a flat confidence score.
   an injected instruction. L3's deterministic bounds check exists as an
   independent second line for that reason.
 - **Classifier-based detection.** Not implemented. Pattern matching only.
+- **Caps on your own tools by default.** Set them with `Runtime(policy_caps=...)`.
 - **Per-order policy bounds.** Caps are flat values per tool argument, not
   cross-checked against earlier tool results.
 - **Scope drift.** Calling a registered tool that's irrelevant to the goal is

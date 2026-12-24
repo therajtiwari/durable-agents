@@ -362,7 +362,19 @@ async def test_cost_cap_exceeded_fails_run() -> None:
     run_id = uuid4()
     await store.append(run_id, 0, _run_started(max_cost_usd=Decimal("0.001")))
 
-    llm = ScriptedLLM([_llm_response(cost_usd=Decimal("1.00"), stop_reason="end_turn")])
+    # Over the cap, and still asking for more work. A final answer that
+    # reached the cap would complete: it is already paid for.
+    llm = ScriptedLLM(
+        [
+            _llm_response(
+                cost_usd=Decimal("1.00"),
+                tool_calls=[
+                    ToolCallInvocation(id="t1", name="lookup_order", arguments={"order_id": "A-8891"})
+                ],
+                stop_reason="tool_use",
+            )
+        ]
+    )
 
     orchestrator = Orchestrator(store=store, llm=llm, tools=_tools())
     state = await orchestrator.run(run_id)

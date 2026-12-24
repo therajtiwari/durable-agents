@@ -17,6 +17,8 @@ class LLMResponse(BaseModel):
     cost_usd: Decimal
     latency_ms: int
     provider_request_id: str
+    model: str = ""
+    """The model that answered, if the provider says. Recorded for audit."""
 
 
 class LLMClient(ABC):

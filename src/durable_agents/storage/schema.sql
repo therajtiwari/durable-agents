@@ -19,9 +19,18 @@ CREATE TABLE IF NOT EXISTS events (
 -- one automatically. A duplicate index here would only cost write throughput
 -- and disk space for zero query benefit.
 
--- Partial index for the three lookups a supervising process actually
--- runs across all runs: find runs awaiting approval, and find runs that
--- have finished. Partial because those three types are a small fraction
--- of the log.
+-- Backs find_awaiting_approval. Partial because these types are a small
+-- fraction of the log.
 CREATE INDEX IF NOT EXISTS idx_events_type ON events (type) WHERE type IN
     ('ApprovalRequested', 'RunCompleted', 'RunFailed');
+
+-- Back find_resumable_runs, which a worker runs on every poll: one entry
+-- per run started and one per run ended, so finding the unfinished ones
+-- never reads the events in between.
+--
+-- On a large live table, create these by hand with CREATE INDEX
+-- CONCURRENTLY first: a plain CREATE INDEX blocks writes while it builds.
+CREATE INDEX IF NOT EXISTS idx_events_run_start ON events (run_id) WHERE seq = 0;
+
+CREATE INDEX IF NOT EXISTS idx_events_run_end ON events (run_id)
+    WHERE type IN ('RunCompleted', 'RunFailed');

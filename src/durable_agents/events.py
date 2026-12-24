@@ -17,7 +17,11 @@ def hash_system_prompt(system_prompt: str) -> str:
 GuardrailLayer = Literal["L1_input", "L2_tool_result", "L3_output", "L4_run_level"]
 GuardrailAction = Literal["ALLOW", "REDACT", "ESCALATE", "BLOCK"]
 RunFailureReason = Literal[
-    "max_steps_exceeded", "max_cost_exceeded", "guardrail_block", "unrecoverable_error"
+    "max_steps_exceeded",
+    "max_cost_exceeded",
+    "guardrail_block",
+    "unrecoverable_error",
+    "incomplete_response",
 ]
 
 
@@ -78,6 +82,11 @@ class LLMCallCompleted(BaseEvent):
     cost_usd: Decimal
     latency_ms: int
     provider_request_id: str
+    model: str = ""
+    """The model that actually answered, when the client reports it.
+    RunStarted.model is only what the run was labelled with; which model
+    a run gets is decided by the LLMClient executing it.
+    """
 
 
 class LLMCallFailed(BaseEvent):

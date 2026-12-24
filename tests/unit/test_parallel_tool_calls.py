@@ -521,10 +521,10 @@ async def test_hallucinated_tool_in_a_batch_does_not_stall_it() -> None:
 
 
 @pytest.mark.asyncio
-async def test_duplicate_ids_from_a_misbehaving_model_still_terminate() -> None:
-    """Nothing stops a provider repeating an id. Matching clears every
-    call sharing it, so the batch finishes instead of looping — the
-    property that matters when the input is malformed.
+async def test_duplicate_ids_from_a_misbehaving_model_still_all_run() -> None:
+    """Nothing stops a provider repeating an id. Results are matched to
+    calls by id, so the orchestrator gives a repeat its own before
+    recording it. Otherwise the first result would answer both.
     """
 
     store = InMemoryEventStore()
@@ -548,9 +548,7 @@ async def test_duplicate_ids_from_a_misbehaving_model_still_terminate() -> None:
     state = await Orchestrator(store=store, llm=llm, tools=tools).run(run_id)
 
     assert state.status == "completed"
-    # One result answers both, which is the honest reading of an
-    # ambiguous id. Termination is the property under test.
-    assert executed == ["weather:Paris"]
+    assert executed == ["weather:Paris", "weather:Tokyo"]
 
 
 @pytest.mark.asyncio

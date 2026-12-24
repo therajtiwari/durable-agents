@@ -93,16 +93,24 @@ class OpenAICompatibleClient(LLMClient):
         latency_ms = int((time.monotonic() - start) * 1000)
 
         body = response.json()
+        if not isinstance(body, dict) or not body.get("choices"):
+            # Some gateways report an upstream failure as a 200 whose body
+            # is the error.
+            raise ValueError(
+                f"no choices in the response from {response.request.url}: {response.text[:2000]}"
+            )
+        # `or`, not a .get() default, throughout: compatible servers send
+        # these fields present but null, which a default does not cover.
         choice = body["choices"][0]
-        message = choice["message"]
-        usage = body.get("usage", {})
-        input_tokens = usage.get("prompt_tokens", 0)
-        output_tokens = usage.get("completion_tokens", 0)
+        message = choice.get("message") or {}
+        usage = body.get("usage") or {}
+        input_tokens = usage.get("prompt_tokens") or 0
+        output_tokens = usage.get("completion_tokens") or 0
 
         return LLMResponse(
             content=message.get("content"),
             tool_calls=self._from_openai_tool_calls(message.get("tool_calls") or []),
-            stop_reason=choice.get("finish_reason", "unknown"),
+            stop_reason=choice.get("finish_reason") or "unknown",
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=(
@@ -111,7 +119,8 @@ class OpenAICompatibleClient(LLMClient):
             )
             / Decimal(1000),
             latency_ms=latency_ms,
-            provider_request_id=body.get("id", ""),
+            provider_request_id=body.get("id") or "",
+            model=body.get("model") or self._model,
         )
 
     async def aclose(self) -> None:
@@ -183,11 +192,22 @@ class OpenAICompatibleClient(LLMClient):
 
     @staticmethod
     def _from_openai_tool_calls(raw: list[dict[str, Any]]) -> list[ToolCallInvocation]:
-        return [
-            ToolCallInvocation(
-                id=call["id"],
-                name=call["function"]["name"],
-                arguments=json.loads(call["function"]["arguments"] or "{}"),
+        calls: list[ToolCallInvocation] = []
+        for call in raw:
+            name = call["function"]["name"]
+            text = call["function"].get("arguments") or "{}"
+            try:
+                arguments = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"the model sent malformed JSON arguments for {name}: {exc}"
+                ) from exc
+            if not isinstance(arguments, dict):
+                raise ValueError(
+                    f"the model sent arguments for {name} that are not a JSON object: {text[:200]}"
+                )
+            # An absent id is filled in by the orchestrator.
+            calls.append(
+                ToolCallInvocation(id=call.get("id") or "", name=name, arguments=arguments)
             )
-            for call in raw
-        ]
+        return calls

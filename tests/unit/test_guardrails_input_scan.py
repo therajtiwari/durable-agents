@@ -61,7 +61,7 @@ def test_naive_field_join_can_falsely_cross_contaminate_digits() -> None:
     # a random hex refund_id and a numeric amount, joined with a bare
     # space, can weld into a run that passes the credit-card Luhn check
     # by pure chance even though neither field is a card number alone.
-    values = {"refund_id": "RF-111111111", "amount_inr": 1005}
+    values = {"refund_id": "RF-411111111", "amount_inr": 1002}
     naive_text = " ".join(str(v) for v in values.values())
     naive_matches, _ = scan_pii(naive_text)
     assert any(m.rule == "pii_credit_card" for m in naive_matches)
@@ -72,7 +72,7 @@ def test_json_serialization_prevents_that_cross_field_contamination() -> None:
     # join — the fix applied in orchestrator.py's L2 hook and
     # output_validate.py's PII check. Quotes/colons/commas break the
     # digit adjacency regardless of what the field values happen to be.
-    values = {"refund_id": "RF-111111111", "amount_inr": 1005}
+    values = {"refund_id": "RF-411111111", "amount_inr": 1002}
     matches, _ = scan_pii(json.dumps(values))
     assert not any(m.rule == "pii_credit_card" for m in matches)
 

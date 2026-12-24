@@ -70,6 +70,21 @@ class InFlightOp:
 
 
 @dataclass(frozen=True)
+class UnresolvedCall:
+    """A tool call that ran out of attempts, so nobody knows whether its
+    side effect happened: a payment that timed out may have gone through.
+
+    Kept so that if the model asks for the same thing again, the repeat
+    carries the same idempotency key and the backend can recognise it.
+    A new key would make it a second payment.
+    """
+
+    tool: str
+    arguments: dict[str, Any]
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
 class PendingApproval:
     step: int
     tool: str
@@ -121,6 +136,13 @@ class RunState:
     rather than per-step because a single step may carry several tool
     calls, and approving one of them must not release the rest.
     """
+    approved_by_seq: int | None = None
+    """The seq of the ApprovalGranted behind the grant above, carried onto
+    the ToolCallRequested it releases so an audit can follow it back.
+    """
+    unresolved_calls: list[UnresolvedCall] = field(default_factory=list)
+    last_stop_reason: str | None = None
+    """Why the model stopped on its most recent response."""
     guardrail_hits: list[GuardrailHit] = field(default_factory=list)
     max_steps: int | None = None
     max_cost_usd: Decimal | None = None
@@ -161,6 +183,7 @@ def apply(state: RunState, event: Event) -> RunState:
                 step=event.step,
                 in_flight=None,
                 messages=[*state.messages, message],
+                last_stop_reason=event.stop_reason,
                 total_tokens=state.total_tokens + event.input_tokens + event.output_tokens,
                 total_cost_usd=state.total_cost_usd + event.cost_usd,
             )
@@ -200,6 +223,7 @@ def apply(state: RunState, event: Event) -> RunState:
                 # past it.
                 approved_step=None,
                 approved_tool_call_id=None,
+                approved_by_seq=None,
             )
 
         case ToolCallCompleted():
@@ -214,6 +238,11 @@ def apply(state: RunState, event: Event) -> RunState:
                 step=event.step,
                 in_flight=None,
                 messages=[*state.messages, message],
+                unresolved_calls=[
+                    call
+                    for call in state.unresolved_calls
+                    if call.idempotency_key != event.idempotency_key
+                ],
             )
 
         case ToolCallFailed():
@@ -240,11 +269,21 @@ def apply(state: RunState, event: Event) -> RunState:
                 tool_name=event.tool,
                 tool_call_id=event.tool_call_id or None,
             )
+            unresolved = state.unresolved_calls
+            # An empty key means the call was refused before it ever ran.
+            if event.idempotency_key and all(
+                call.idempotency_key != event.idempotency_key for call in unresolved
+            ):
+                unresolved = [
+                    *unresolved,
+                    UnresolvedCall(event.tool, event.arguments, event.idempotency_key),
+                ]
             return replace(
                 state,
                 step=event.step,
                 in_flight=None,
                 messages=[*state.messages, message],
+                unresolved_calls=unresolved,
             )
 
         case GuardrailTriggered():
@@ -280,6 +319,7 @@ def apply(state: RunState, event: Event) -> RunState:
                 status="running",
                 pending_approval=None,
                 approved_step=pending.step if pending else None,
+                approved_by_seq=event.seq,
                 approved_tool_call_id=(
                     pending.tool_call_id if pending and pending.tool_call_id else None
                 ),
@@ -324,6 +364,29 @@ def apply(state: RunState, event: Event) -> RunState:
 
         case _:
             assert_never(event)
+
+
+def unanswered_calls(
+    tool_calls: list[ToolCallInvocation], later_messages: list[Message]
+) -> list[ToolCallInvocation]:
+    """Which of an assistant turn's tool calls still have no result.
+
+    Answers are matched by tool_call_id. A tool message carrying no id
+    comes from a log written before that field existed, where only one
+    call was ever outstanding at a time — such a message answers the
+    first still-open call, which is what that older log meant by
+    position.
+    """
+
+    pending = list(tool_calls)
+    for message in later_messages:
+        if message.role != "tool":
+            continue
+        if message.tool_call_id:
+            pending = [call for call in pending if call.id != message.tool_call_id]
+        elif pending:
+            pending.pop(0)
+    return pending
 
 
 def rebuild_state(events: list[Event]) -> RunState:
