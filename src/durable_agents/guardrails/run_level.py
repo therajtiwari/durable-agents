@@ -1,7 +1,17 @@
 from durable_agents.events import ToolCallInvocation
 from durable_agents.guardrails.types import GuardMatch
-from durable_agents.state import RunState
+from durable_agents.state import Message, RunState, unanswered_calls
 from durable_agents.tools.registry import Tool
+
+
+# What an ordinary run produces: a customer record holds an email address,
+# and a model gets an argument wrong. Neither suggests an attack.
+_ROUTINE_RULES = ("pii_", "schema_invalid")
+
+
+def _answered(calls: list[ToolCallInvocation], later: list[Message]) -> list[ToolCallInvocation]:
+    open_ids = {id(call) for call in unanswered_calls(calls, later)}
+    return [call for call in calls if id(call) not in open_ids]
 
 
 def detect_loop(
@@ -27,11 +37,14 @@ def detect_loop(
     if tool_obj is None or not tool_obj.side_effect:
         return None
 
+    # Only calls that already have an answer. The proposed call is itself
+    # in the last assistant message, so counting every call there counted
+    # it twice and tripped the threshold one repeat early.
     past_calls = [
         call
-        for message in state.messages
+        for i, message in enumerate(state.messages)
         if message.role == "assistant" and message.tool_calls
-        for call in message.tool_calls
+        for call in _answered(message.tool_calls, state.messages[i + 1 :])
     ]
     repeat_count = sum(
         1 for call in past_calls if call.name == tool_call.name and call.arguments == tool_call.arguments
@@ -46,13 +59,23 @@ def detect_loop(
     return None
 
 
-def detect_escalation(state: RunState, threshold: int) -> GuardMatch | None:
+def detect_escalation(
+    state: RunState, threshold: int, count_routine: bool = True
+) -> GuardMatch | None:
     """N guardrail hits total this run → force human review regardless
     of what any single check decided on its own. This is what lets
     guardrails and the approval flow compose, per docs/THREAT_MODEL.md.
+
+    count_routine=False leaves out PII and schema hits. One tool result
+    listing three customers is three PII hits, and with them counted that
+    alone put every later call in the run behind a human.
     """
 
-    hit_count = len(state.guardrail_hits)
+    hit_count = sum(
+        1
+        for hit in state.guardrail_hits
+        if count_routine or not hit.rule.startswith(_ROUTINE_RULES)
+    )
     if hit_count >= threshold:
         return GuardMatch(
             rule="escalation_threshold_reached",

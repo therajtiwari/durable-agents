@@ -401,6 +401,46 @@ not re-executed.
 
 ---
 
+## 0.2.0
+
+**What one decision produces is appended in one transaction**
+(`EventStore.append_many`). Rejected: keeping separate appends and
+stopping at the first conflict. That fixes the race but not the crash
+between two appends. The old code ignored a conflict on the first event
+and still wrote the second, so a slow worker was able to append
+`RunFailed` after another worker had finished the run. `append_many` has
+a default built on `append`, so existing custom stores keep working.
+
+**Placeholders are restored before the response is recorded.** Rejected:
+restoring only when a tool runs. Approvers, policy caps and the final
+answer all need the real value, and they read the log. The cost is that
+assistant messages now hold real values and must be redacted when they
+are sent again.
+
+**A call that ran out of attempts keeps its idempotency key if the model
+repeats it.** The outcome is unknown, so a new key risks a second
+payment. Rejected: matching on the tool name alone, which would merge
+different payments. A repeat with changed arguments still gets a new key.
+
+**A plain `def` tool is refused.** Rejected: running it in a thread. That
+would silently move application code to another thread, and code that
+uses the event loop would break in ways that are hard to find.
+
+**A run that keeps raising is delayed, not marked failed.** Rejected: a
+`RunFailed` after N errors. The usual causes are a database outage or a
+worker without the right tools. Those are faults in the process, and
+`RunFailed` can never be taken back.
+
+**`approval_seq` is required over HTTP and optional in `Runtime`.** An
+HTTP decision always comes from a person who looked at a screen earlier.
+A direct caller often approves in the same function that read the state.
+
+**Caps are checked only before a new model call.** Only a model call
+spends steps or money. This closes the earlier open question about caps
+and in-flight operations.
+
+---
+
 ## Known open questions
 
 Recorded rather than quietly settled:
@@ -409,9 +449,6 @@ Recorded rather than quietly settled:
   their agent *around* this runtime. Wrapping an agent loop someone
   already has would likely matter more for real usage than anything
   else on the roadmap.
-- **Cap checks precede the in-flight check** in the main loop, so a run
-  can hit its step/cost cap while a tool call is genuinely dangling,
-  leaving that side effect unresolved.
 - **An L1 `ESCALATE` fails closed (`BLOCK`)** because there is no tool
   call in context to attach an `ApprovalRequested` to, and that event's
   schema requires one.

@@ -45,7 +45,7 @@ from durable_agents.guardrails.decisions import PROFILES, GuardrailProfile, deci
 from durable_agents.guardrails.types import GuardMatch, ScanResult
 from durable_agents.llm.protocol import LLMClient, LLMResponse
 from durable_agents.llm.scripted import ScriptedLLM
-from durable_agents.orchestrator import Orchestrator
+from durable_agents.orchestrator import MissingToolError, Orchestrator
 from durable_agents.runtime import Run, Runtime
 from durable_agents.state import (
     GuardrailHit,
@@ -63,7 +63,7 @@ from durable_agents.storage.schema import create_schema, schema_sql
 from durable_agents.tools.registry import Tool, idempotency_key, tool
 from durable_agents.worker import Worker
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     # The five names most users need
@@ -84,6 +84,7 @@ __all__ = [
     "schema_sql",
     # The loop itself, for anyone who wants it without the Runtime facade
     "Orchestrator",
+    "MissingToolError",
     # Derived state
     "RunState",
     "RunStatus",

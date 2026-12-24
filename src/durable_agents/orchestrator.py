@@ -5,10 +5,13 @@ import math
 import os
 import signal
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, assert_never
 from uuid import UUID
+
+from pydantic import ValidationError
 
 from durable_agents.events import (
     ApprovalRequested,
@@ -20,6 +23,7 @@ from durable_agents.events import (
     LLMCallRequested,
     RunCompleted,
     RunFailed,
+    RunFailureReason,
     ToolCallCompleted,
     ToolCallFailed,
     ToolCallInvocation,
@@ -28,12 +32,13 @@ from durable_agents.events import (
 from durable_agents.guardrails.decisions import GuardrailProfile, decide, get_profile
 from durable_agents.guardrails.input_scan import scan_input
 from durable_agents.guardrails.output_validate import validate_output
-from durable_agents.guardrails.patterns import scan_pii
+from durable_agents.guardrails.patterns import PIIVault, redact_injections, scan_pii
 from durable_agents.guardrails.run_level import detect_escalation, detect_loop
 from durable_agents.guardrails.tool_result_scan import scan_tool_result, wrap_untrusted
 from durable_agents.guardrails.types import GuardMatch
 from durable_agents.llm.protocol import LLMClient
-from durable_agents.state import Message, RunState, rebuild_state
+from durable_agents.state import InFlightOp, Message, RunState, rebuild_state, unanswered_calls
+from durable_agents.storage.codec import storable_text
 from durable_agents.storage.protocol import ConcurrencyConflict, EventStore
 from durable_agents.tools.registry import Tool, idempotency_key
 
@@ -58,6 +63,83 @@ Decision = CallLLM | ExecuteTool | Finish
 # No handler is attached here on purpose: configuring output is the
 # consuming application's job, not a library's.
 logger = logging.getLogger(__name__)
+
+# What different providers call "I was cut off", as opposed to "I'm done".
+_INCOMPLETE_STOP_REASONS = frozenset({"length", "max_tokens", "content_filter", "refusal"})
+
+
+class MissingToolError(RuntimeError):
+    """This process was asked to continue a run that needs a tool it does
+    not have.
+
+    Raised and not recorded: the run is fine, this process is configured
+    wrong, and one that has the tool can still finish it.
+    """
+
+    def __init__(self, run_id: UUID, tool_name: str) -> None:
+        super().__init__(
+            f"run {run_id} needs the tool {tool_name!r}, which is not registered here; "
+            f"resume it from a process that has it"
+        )
+        self.run_id = run_id
+        self.tool_name = tool_name
+
+
+def _now() -> datetime:
+    """Read when an event is recorded, never earlier: a timestamp taken
+    before a slow call dates its outcome to before it happened.
+    """
+
+    return datetime.now(timezone.utc)
+
+
+def _describe_error(exc: BaseException) -> str:
+    # Some exceptions, TimeoutError for one, have no message.
+    return _safe_str(exc) or type(exc).__name__
+
+
+def _map_leaves(value: Any, fn: Callable[[str], str]) -> Any:
+    """Apply a text transformation to every value inside JSON-like data.
+
+    Numbers are included, because a card number is as likely to arrive as
+    one, but a number fn leaves alone keeps its type.
+    """
+
+    if isinstance(value, str):
+        return fn(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        text = str(value)
+        changed = fn(text)
+        return value if changed == text else changed
+    if isinstance(value, dict):
+        return {k: _map_leaves(v, fn) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_map_leaves(v, fn) for v in value]
+    return value
+
+
+def _with_unique_ids(calls: list[ToolCallInvocation], seq: int) -> list[ToolCallInvocation]:
+    """Give calls that share an id, or have none, one of their own.
+
+    Results are matched to calls by id, so two calls sharing one were
+    both answered by the first result and the second never ran. The new
+    id is what gets sent back to the provider for call and result alike,
+    so the conversation stays consistent.
+    """
+
+    used = {call.id for call in calls}
+    seen: set[str] = set()
+    unique: list[ToolCallInvocation] = []
+    for i, call in enumerate(calls):
+        if not call.id or call.id in seen:
+            new_id = f"call_{seq}_{i}"
+            while new_id in used:
+                new_id += "_"
+            used.add(new_id)
+            call = call.model_copy(update={"id": new_id})
+        seen.add(call.id)
+        unique.append(call)
+    return unique
 
 
 def decide_next_action(state: RunState) -> Decision:
@@ -95,7 +177,7 @@ def decide_next_action(state: RunState) -> Decision:
     if not assistant.tool_calls:
         return Finish(final_answer=assistant.content or "")
 
-    unanswered = _unanswered_calls(assistant.tool_calls, state.messages[assistant_index + 1 :])
+    unanswered = unanswered_calls(assistant.tool_calls, state.messages[assistant_index + 1 :])
     if unanswered:
         return ExecuteTool(tool_call=unanswered[0])
     return CallLLM()
@@ -106,29 +188,6 @@ def _last_assistant_index(messages: list[Message]) -> int | None:
         if messages[i].role == "assistant":
             return i
     return None
-
-
-def _unanswered_calls(
-    tool_calls: list[ToolCallInvocation], later_messages: list[Message]
-) -> list[ToolCallInvocation]:
-    """Which of this turn's tool calls still have no result.
-
-    Answers are matched by tool_call_id. A tool message carrying no id
-    comes from a log written before that field existed, where only one
-    call was ever outstanding at a time — such a message answers the
-    first still-open call, which is what that older log meant by
-    position.
-    """
-
-    pending = list(tool_calls)
-    for message in later_messages:
-        if message.role != "tool":
-            continue
-        if message.tool_call_id:
-            pending = [call for call in pending if call.id != message.tool_call_id]
-        elif pending:
-            pending.pop(0)
-    return pending
 
 
 def _tool_schemas(tools: dict[str, Tool]) -> list[dict[str, Any]]:
@@ -162,8 +221,10 @@ def _json_safe(value: Any, depth: int = 0) -> Any:
     if depth > _MAX_RESULT_DEPTH:
         return _safe_str(value)
     # bool first: it is a subclass of int, and both are JSON-native.
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return storable_text(value)
     if isinstance(value, float):
         # NaN and Infinity are what Python's json emits by default and
         # what Postgres then rejects outright — "invalid input syntax for
@@ -181,7 +242,7 @@ def _json_safe(value: Any, depth: int = 0) -> Any:
 
 def _safe_str(value: Any) -> str:
     try:
-        return str(value)
+        return storable_text(str(value))
     except Exception:  # a __str__ of someone else's making
         return f"<unrepresentable {type(value).__name__}>"
 
@@ -212,14 +273,44 @@ def normalize_tool_result(result: Any) -> dict[str, Any]:
     return safe
 
 
-def _estimate_tokens(state: RunState) -> int:
+def _estimate_tokens(messages: Sequence[Message]) -> int:
     """Rough pre-call estimate only — the real count comes back with the
     response. ~4 characters per token is a common English-text
-    approximation, good enough for a pre-flight cap check.
+    approximation, good enough to size a request with.
     """
 
-    total_chars = sum(len(m.content or "") for m in state.messages)
+    total_chars = 0
+    for message in messages:
+        total_chars += len(message.content or "")
+        for call in message.tool_calls or []:
+            total_chars += len(call.name) + len(json.dumps(call.arguments))
     return total_chars // 4
+
+
+_OMITTED_RESULT = "[earlier tool result omitted to fit the context window]"
+
+
+def fit_context(messages: list[Message], max_tokens: int) -> list[Message]:
+    """Drop the oldest tool results until the conversation fits.
+
+    Contents are replaced, not messages removed: providers reject a
+    conversation where a tool call has no answer. The goal, the model's
+    own words and the results it has not seen yet are always kept, so
+    this can still end up over budget, in which case the provider gets
+    to say so.
+    """
+
+    fitted = list(messages)
+    excess = _estimate_tokens(fitted) - max_tokens
+    latest_turn = _last_assistant_index(fitted) or 0
+    for i in range(latest_turn):
+        if excess <= 0:
+            break
+        content = fitted[i].content or ""
+        if fitted[i].role == "tool" and len(content) > len(_OMITTED_RESULT):
+            fitted[i] = replace(fitted[i], content=_OMITTED_RESULT)
+            excess -= (len(content) - len(_OMITTED_RESULT)) // 4
+    return fitted
 
 
 class Orchestrator:
@@ -246,6 +337,8 @@ class Orchestrator:
         max_llm_attempts: int = 3,
         max_tool_attempts: int = 3,
         retry_base_delay_seconds: float = 1.0,
+        policy_caps: Mapping[str, Mapping[str, float]] | None = None,
+        max_context_tokens: int | None = None,
         kill_after_seq: int | None = None,
         kill_after_tool_execution_seq: int | None = None,
     ) -> None:
@@ -266,6 +359,8 @@ class Orchestrator:
         self._max_llm_attempts = max_llm_attempts
         self._max_tool_attempts = max_tool_attempts
         self._retry_base_delay_seconds = retry_base_delay_seconds
+        self._policy_caps = policy_caps or {}
+        self._max_context_tokens = max_context_tokens
         # Chaos-testing hooks only — both None in every normal path, since
         # nothing sets them unless a test explicitly asks for a kill point.
         # Passed explicitly rather than read from an env var here, to keep
@@ -285,15 +380,6 @@ class Orchestrator:
         # it happens inside one reconcile() call between two appends.
         self._kill_after_seq = kill_after_seq
         self._kill_after_tool_execution_seq = kill_after_tool_execution_seq
-        # Tracks, for the current run() call only, which seqs THIS
-        # invocation itself appended a Requested for. Reset at the top of
-        # every run() call — a dangling op already sitting in the log
-        # before this invocation even started reading events is a real
-        # recovery, whether that's because a different process died or
-        # because a previous, separate run() call on this same instance
-        # left it (run() only returns once in_flight is resolved, so in
-        # practice this only ever means "a different process").
-        self._requested_this_run: set[int] = set()
 
     async def _backoff(self, attempts: int) -> None:
         """Exponential, applied before a retry rather than after a
@@ -318,8 +404,25 @@ class Orchestrator:
         kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
         os.kill(os.getpid(), kill_signal)
 
+    def _policy_caps_for(self, profile: GuardrailProfile) -> dict[str, dict[str, float]]:
+        """The profile's caps with the consumer's own merged over them."""
+
+        caps = {tool: dict(limits) for tool, limits in profile.policy_caps.items()}
+        for tool_name, limits in self._policy_caps.items():
+            caps[tool_name] = {**caps.get(tool_name, {}), **limits}
+        return caps
+
+    def _vault_for(self, state: RunState, profile: GuardrailProfile) -> PIIVault:
+        """The numbering the model has been shown so far, so a placeholder
+        in a recorded guardrail hit means the same thing it means there.
+        """
+
+        vault = PIIVault()
+        self._sanitize_for_llm(state.messages, profile, vault)
+        return vault
+
     def _sanitize_for_llm(
-        self, messages: list[Message], profile: GuardrailProfile
+        self, messages: list[Message], profile: GuardrailProfile, vault: PIIVault | None = None
     ) -> list[Message]:
         """Applied only to what's sent to the LLM, never to state.messages
         itself — the stored history stays the raw ground truth an
@@ -327,54 +430,79 @@ class Orchestrator:
 
         Recomputed fresh on every call rather than redacted once and
         persisted: a tool result from step 1 still needs to be delimited
-        when the full history is resent at step 5, and scan_pii/
-        wrap_untrusted are pure and cheap enough that recomputing costs
-        nothing worth caching.
+        when the full history is resent at step 5. Messages are only ever
+        added at the end, so walking them in order gives every value the
+        same placeholder each time.
 
-        Both halves follow the profile. The "off" profile leaves what
-        the model sees exactly as the log recorded it, which is what
-        "off" has to mean for it to be worth having: a consumer who
-        wants durable execution and no opinions should not find their
-        prompts quietly rewritten.
+        Assistant turns are redacted too. They hold real values, because
+        placeholders are restored before a response is recorded.
+
+        Everything here follows the profile. The "off" profile leaves
+        what the model sees exactly as the log recorded it, which is what
+        "off" has to mean for it to be worth having.
         """
+
+        shared = vault if vault is not None else PIIVault()
 
         def redact(text: str) -> str:
             if not profile.pii_detection:
                 return text
-            _matches, redacted = scan_pii(text)
+            _matches, redacted = scan_pii(text, vault=shared)
             return redacted
 
+        def redact_untrusted(text: str) -> str:
+            text = redact(text)
+            if not profile.injection_patterns:
+                return text
+            return redact_injections(text, lambda match: decide(match, profile) == "REDACT")
+
         sanitized: list[Message] = []
-        for i, message in enumerate(messages):
-            if i == 0 and message.role == "user" and message.content is not None:
-                sanitized.append(replace(message, content=redact(message.content)))
-            elif message.role == "tool" and message.content is not None:
-                content = redact(message.content)
-                if profile.delimit_tool_results:
+        for message in messages:
+            content = message.content
+            if message.role == "assistant":
+                sanitized.append(
+                    replace(
+                        message,
+                        content=redact(content) if content else content,
+                        tool_calls=[
+                            call.model_copy(
+                                update={"arguments": _map_leaves(call.arguments, redact)}
+                            )
+                            for call in message.tool_calls
+                        ]
+                        if message.tool_calls
+                        else message.tool_calls,
+                    )
+                )
+            elif content is not None:
+                content = redact_untrusted(content)
+                if message.role == "tool" and profile.delimit_tool_results:
                     content = wrap_untrusted(message.tool_name or "unknown", content)
                 sanitized.append(replace(message, content=content))
             else:
                 sanitized.append(message)
         return sanitized
 
-    async def _append_guardrail_hits(
+    def _guardrail_events(
         self,
         run_id: UUID,
         seq: int,
-        now: datetime,
         layer: GuardrailLayer,
         step: int,
         matches: list[GuardMatch],
         profile: GuardrailProfile,
-    ) -> tuple[int, str]:
-        """Appends one GuardrailTriggered per match, in the order given.
-        Returns (next unused seq, worst action) — one BLOCK is enough to
-        stop regardless of what any other match alone decided, so the
-        caller only needs the single worst verdict, not the whole list.
+    ) -> tuple[list[Event], str]:
+        """One GuardrailTriggered per match, numbered from seq, and the
+        worst action among them — one BLOCK is enough to stop regardless
+        of what any other match alone decided.
+
+        Builds the events without appending them: they go into the log
+        together with whatever was decided because of them, or not at all.
         """
 
         severity = {"ALLOW": 0, "REDACT": 1, "ESCALATE": 2, "BLOCK": 3}
         worst = "ALLOW"
+        events: list[Event] = []
         # Detections from a layer this profile has switched off are
         # dropped here rather than at each call site, so every path gets
         # the filter and none can forget it. Nothing is appended for
@@ -393,45 +521,57 @@ class Orchestrator:
                 )
             else:
                 logger.debug("guardrail %s on run %s: %s", action, run_id, match.rule)
-            await self._append(
-                run_id,
-                seq,
+            events.append(
                 GuardrailTriggered(
-                    seq=seq,
-                    created_at=now,
+                    seq=seq + len(events),
+                    created_at=_now(),
                     layer=layer,
                     rule=match.rule,
                     action=action,
                     step=step,
                     detail=match.detail,
                     latency_ms=0,
-                ),
+                )
             )
-            seq += 1
             if severity[action] > severity[worst]:
                 worst = action
-        return seq, worst
+        return events, worst
 
-    async def _append(self, run_id: UUID, seq: int, event: Event) -> None:
+    async def _append(self, run_id: UUID, seq: int, *events: Event) -> bool:
+        """Append events as one unit. False if another worker got there first.
+
+        Losing that race needs no handling by the caller: whatever the
+        winner appended is now the truth, and every caller falls through
+        to the top of run()'s loop, which re-reads the log and re-decides.
+        What matters is that a loser writes *nothing*. Everything one
+        decision produces has to go through a single call here, since
+        appending the second half after the first half lost would record
+        a conclusion about a log that has moved on.
+        """
+
         try:
-            await self._store.append(run_id, seq, event)
+            if len(events) == 1:
+                await self._store.append(run_id, seq, events[0])
+            else:
+                await self._store.append_many(run_id, seq, events)
         except ConcurrencyConflict:
-            # Another worker on the same run_id already claimed this seq.
-            # Whatever they appended is now the truth; every caller of
-            # _append falls straight through to the top of run()'s while
-            # loop regardless of what happens here, which re-reads events
-            # fresh and re-decides from there. Nothing else to do.
-            return
-        if self._kill_after_seq is not None and seq == self._kill_after_seq:
+            return False
+        if self._kill_after_seq is not None and any(
+            e.seq == self._kill_after_seq for e in events
+        ):
             self._maybe_chaos_kill()
+        return True
 
     async def run(self, run_id: UUID) -> RunState:
-        self._requested_this_run = set()
+        # Seqs of the Requested events THIS call appended. An in-flight op
+        # not among them was already dangling, so finishing it is a real
+        # recovery. Local to the call because one Orchestrator serves many
+        # runs at once, and seqs from different runs collide.
+        requested: set[int] = set()
         while True:
             events = await self._store.read(run_id)
             state = rebuild_state(events)
             next_seq = len(events)
-            now = datetime.now(timezone.utc)
 
             if state.status in ("completed", "failed", "awaiting_approval"):
                 logger.info(
@@ -443,28 +583,8 @@ class Orchestrator:
                 )
                 return state
 
-            if state.max_steps is not None and state.step >= state.max_steps:
-                await self._append(
-                    run_id,
-                    next_seq,
-                    RunFailed(
-                        seq=next_seq, created_at=now, reason="max_steps_exceeded", detail=None
-                    ),
-                )
-                continue
-
-            if state.max_cost_usd is not None and state.total_cost_usd >= state.max_cost_usd:
-                await self._append(
-                    run_id,
-                    next_seq,
-                    RunFailed(
-                        seq=next_seq, created_at=now, reason="max_cost_exceeded", detail=None
-                    ),
-                )
-                continue
-
             if state.in_flight is not None:
-                recovered = state.in_flight.seq not in self._requested_this_run
+                recovered = state.in_flight.seq not in requested
                 if recovered:
                     logger.info(
                         "run %s recovering in-flight %s op from seq %d (%d prior attempts)",
@@ -473,188 +593,123 @@ class Orchestrator:
                         state.in_flight.seq,
                         state.in_flight.attempts,
                     )
-                await self._reconcile(run_id, next_seq, now, state, recovered)
+                await self._reconcile(run_id, next_seq, state, recovered)
                 continue
 
             decision = decide_next_action(state)
             match decision:
                 case CallLLM():
-                    seq = next_seq
-                    if state.step == 0:
-                        # L1 — runs exactly once per run, on the very
-                        # first LLM call. state.step stays 0 until the
-                        # first LLMCallRequested is appended, so this
-                        # gate can't fire twice.
-                        profile = get_profile(state.guardrail_profile)
-                        goal = state.messages[0].content or ""
-                        scan_result = await scan_input(goal)
-                        seq, worst = await self._append_guardrail_hits(
-                            run_id, seq, now, "L1_input", state.step, scan_result.matches, profile
-                        )
-                        if worst in ("BLOCK", "ESCALATE"):
-                            # No tool call exists yet at this point to
-                            # attach a human-approval request to (that
-                            # event shape assumes a tool + arguments) —
-                            # until that's designed, an L1 escalation
-                            # fails closed instead of parking.
-                            await self._append(
-                                run_id,
-                                seq,
-                                RunFailed(
-                                    seq=seq,
-                                    created_at=now,
-                                    reason="guardrail_block",
-                                    detail="L1 input scan blocked this run",
-                                ),
-                            )
-                            continue
-                    # Tracked for the same reason tool requests are: an
-                    # op already dangling before this invocation started
-                    # is a genuine crash recovery, one this invocation
-                    # itself requested is not. Only ToolCallCompleted
-                    # records the flag, but keeping the bookkeeping
-                    # uniform stops "is this a recovery?" from silently
-                    # answering yes for every LLM call ever made.
-                    self._requested_this_run.add(seq)
-                    await self._append(
-                        run_id,
-                        seq,
-                        LLMCallRequested(
-                            seq=seq,
-                            created_at=now,
-                            step=state.step + 1,
-                            message_count=len(state.messages),
-                            estimated_tokens=_estimate_tokens(state),
-                        ),
-                    )
+                    await self._request_llm_call(run_id, next_seq, state, requested)
                 case ExecuteTool(tool_call=tool_call):
-                    await self._request_tool_call(run_id, next_seq, now, state, tool_call)
+                    await self._request_tool_call(run_id, next_seq, state, tool_call, requested)
                 case Finish(final_answer=final_answer):
-                    await self._append(
-                        run_id,
-                        next_seq,
-                        RunCompleted(
-                            seq=next_seq,
-                            created_at=now,
-                            final_answer=final_answer,
-                            total_steps=state.step,
-                            total_tokens=state.total_tokens,
-                            total_cost_usd=state.total_cost_usd,
-                        ),
-                    )
+                    await self._finish(run_id, next_seq, state, final_answer)
                 case _:
                     assert_never(decision)
+
+    async def _finish(
+        self, run_id: UUID, next_seq: int, state: RunState, final_answer: str
+    ) -> None:
+        if (state.last_stop_reason or "").lower() in _INCOMPLETE_STOP_REASONS:
+            # The text so far stays readable on the LLMCallCompleted. What
+            # it must not become is final_answer on a "completed" run: a
+            # caller acting on that has no way to tell half a sentence
+            # from a whole one.
+            await self._append(
+                run_id,
+                next_seq,
+                RunFailed(
+                    seq=next_seq,
+                    created_at=_now(),
+                    reason="incomplete_response",
+                    detail=f"the model stopped early (stop_reason={state.last_stop_reason})",
+                ),
+            )
+            return
+        await self._append(
+            run_id,
+            next_seq,
+            RunCompleted(
+                seq=next_seq,
+                created_at=_now(),
+                final_answer=final_answer,
+                total_steps=state.step,
+                total_tokens=state.total_tokens,
+                total_cost_usd=state.total_cost_usd,
+            ),
+        )
+
+    async def _request_llm_call(
+        self, run_id: UUID, next_seq: int, state: RunState, requested: set[int]
+    ) -> None:
+        # Caps gate starting another model call and nothing else. That is
+        # the only thing that spends either budget, and checking them any
+        # earlier fails a run whose answer has already been paid for, or
+        # one whose last permitted call was requested but not yet made.
+        exceeded: RunFailureReason | None = None
+        if state.max_steps is not None and state.step >= state.max_steps:
+            exceeded = "max_steps_exceeded"
+        elif state.max_cost_usd is not None and state.total_cost_usd >= state.max_cost_usd:
+            exceeded = "max_cost_exceeded"
+        if exceeded is not None:
+            await self._append(
+                run_id,
+                next_seq,
+                RunFailed(seq=next_seq, created_at=_now(), reason=exceeded, detail=None),
+            )
+            return
+
+        hits: list[Event] = []
+        if state.step == 0:
+            # L1 — runs exactly once per run, on the very first LLM call.
+            # state.step stays 0 until the first LLMCallRequested, which is
+            # appended together with these hits, so this can't fire twice.
+            profile = get_profile(state.guardrail_profile)
+            scan_result = await scan_input(state.messages[0].content or "")
+            hits, worst = self._guardrail_events(
+                run_id, next_seq, "L1_input", state.step, scan_result.matches, profile
+            )
+            if worst in ("BLOCK", "ESCALATE"):
+                # No tool call exists yet at this point to attach a
+                # human-approval request to (that event shape assumes a
+                # tool + arguments) — until that's designed, an L1
+                # escalation fails closed instead of parking.
+                await self._append(
+                    run_id,
+                    next_seq,
+                    *hits,
+                    RunFailed(
+                        seq=next_seq + len(hits),
+                        created_at=_now(),
+                        reason="guardrail_block",
+                        detail="L1 input scan blocked this run",
+                    ),
+                )
+                return
+
+        seq = next_seq + len(hits)
+        if await self._append(
+            run_id,
+            next_seq,
+            *hits,
+            LLMCallRequested(
+                seq=seq,
+                created_at=_now(),
+                step=state.step + 1,
+                message_count=len(state.messages),
+                estimated_tokens=_estimate_tokens(state.messages),
+            ),
+        ):
+            requested.add(seq)
 
     async def _request_tool_call(
         self,
         run_id: UUID,
         next_seq: int,
-        now: datetime,
         state: RunState,
         tool_call: ToolCallInvocation,
+        requested: set[int],
     ) -> None:
-        tool_obj = self._tools.get(tool_call.name)
-        if tool_obj is None:
-            await self._append(
-                run_id,
-                next_seq,
-                ToolCallFailed(
-                    seq=next_seq,
-                    created_at=now,
-                    step=state.step,
-                    tool=tool_call.name,
-                    arguments=tool_call.arguments,
-                    idempotency_key="",
-                    error=f"unknown tool: {tool_call.name}",
-                    attempt=1,
-                    tool_call_id=tool_call.id,
-                ),
-            )
-            return
-
-        # L3 (schema/allowlist/policy/PII-in-output) + L4 loop detection.
-        # tool_obj is already known non-None here, so validate_output's
-        # own allowlist check can never fire through this path — the
-        # unknown-tool case above already handled that non-adversarially.
-        seq = next_seq
-        profile = get_profile(state.guardrail_profile)
-        output_result = await validate_output(tool_call, self._tools, policy_caps=profile.policy_caps)
-        matches = list(output_result.matches)
-        loop_match = detect_loop(state, tool_call, self._tools, threshold=profile.loop_threshold)
-        if loop_match is not None:
-            matches.append(loop_match)
-        seq, worst = await self._append_guardrail_hits(
-            run_id, seq, now, "L3_output", state.step, matches, profile
-        )
-        if worst == "BLOCK":
-            # A schema violation is the model getting an argument wrong,
-            # which is the most ordinary mistake in tool calling — not an
-            # attack, and not a reason to destroy a run that has already
-            # cost real money. Every other framework hands the error back
-            # so the model can correct itself, and this one used to be
-            # measurably *less* reliable with guardrails on than off for
-            # exactly this case.
-            #
-            # The tool call is still blocked (nothing executes, and the
-            # GuardrailTriggered event above records BLOCK truthfully) —
-            # what changes is that the run continues, with the validation
-            # error surfaced to the model as a tool result. Bounded by
-            # max_steps like any other loop, since each correction costs
-            # a step.
-            #
-            # A violation of anything else — an unregistered tool, a
-            # policy cap actually exceeded, a real loop — still ends the
-            # run, because continuing there is the unsafe direction.
-            considered = [m for m in matches if profile.considers(m.rule)]
-            schema_problems = [m for m in considered if m.rule == "schema_invalid"]
-            blocked_by_anything_else = any(
-                decide(m, profile) == "BLOCK" for m in considered if m.rule != "schema_invalid"
-            )
-            if schema_problems and not blocked_by_anything_else:
-                detail = schema_problems[0].detail
-                await self._append(
-                    run_id,
-                    seq,
-                    ToolCallFailed(
-                        seq=seq,
-                        created_at=now,
-                        step=state.step,
-                        tool=tool_call.name,
-                        arguments=tool_call.arguments,
-                        idempotency_key="",
-                        error=f"invalid arguments: {detail.get('error', 'schema validation failed')}",
-                        attempt=1,
-                        final_attempt=True,
-                        tool_call_id=tool_call.id,
-                    ),
-                )
-                return
-
-            await self._append(
-                run_id,
-                seq,
-                RunFailed(
-                    seq=seq,
-                    created_at=now,
-                    reason="guardrail_block",
-                    detail=f"blocked before executing {tool_call.name}",
-                ),
-            )
-            return
-
-        # L4 escalation — N guardrail hits this run so far → force human
-        # review regardless of what the tool's own requires_approval
-        # predicate says. Reuses the exact same ApprovalRequested/grant/
-        # deny machinery as an ordinary approval, since a real tool call
-        # is already in context here.
-        escalation_match = detect_escalation(state, threshold=profile.escalation_threshold)
-        forced_by_escalation = False
-        if escalation_match is not None:
-            seq, escalation_action = await self._append_guardrail_hits(
-                run_id, seq, now, "L4_run_level", state.step, [escalation_match], profile
-            )
-            forced_by_escalation = escalation_action == "ESCALATE"
-
         # A grant releases one specific call. Matching on the id matters
         # once a step can carry several calls: approving the one that
         # needed a human must not wave the others through. The step-level
@@ -665,230 +720,387 @@ class Orchestrator:
         else:
             already_approved = state.approved_step is not None and state.approved_step == state.step
 
-        if not already_approved and (tool_obj.requires_approval(tool_call.arguments) or forced_by_escalation):
+        def refused(seq: int, error: str) -> ToolCallFailed:
+            return ToolCallFailed(
+                seq=seq,
+                created_at=_now(),
+                step=state.step,
+                tool=tool_call.name,
+                arguments=tool_call.arguments,
+                idempotency_key="",
+                error=error,
+                attempt=1,
+                tool_call_id=tool_call.id,
+            )
+
+        tool_obj = self._tools.get(tool_call.name)
+        if tool_obj is None:
+            if already_approved:
+                # Not a hallucination: the tool existed when a human was
+                # asked about it. Recording "unknown tool" would throw
+                # their approval away over a misconfigured process.
+                raise MissingToolError(run_id, tool_call.name)
+            await self._append(
+                run_id, next_seq, refused(next_seq, f"unknown tool: {tool_call.name}")
+            )
+            return
+
+        # L3 (schema/allowlist/policy/PII-in-output) + L4 loop detection.
+        # tool_obj is already known non-None here, so validate_output's
+        # own allowlist check can never fire through this path — the
+        # unknown-tool case above already handled that non-adversarially.
+        profile = get_profile(state.guardrail_profile)
+        output_result = await validate_output(
+            tool_call,
+            self._tools,
+            policy_caps=self._policy_caps_for(profile),
+            vault=self._vault_for(state, profile),
+        )
+        matches = list(output_result.matches)
+        loop_match = detect_loop(state, tool_call, self._tools, threshold=profile.loop_threshold)
+        if loop_match is not None:
+            matches.append(loop_match)
+        events, worst = self._guardrail_events(
+            run_id, next_seq, "L3_output", state.step, matches, profile
+        )
+        # A schema violation is the model getting an argument wrong, which
+        # is the most ordinary mistake in tool calling — not an attack,
+        # and not a reason to destroy a run that has already cost real
+        # money. So the call does not execute, but the run continues, with
+        # the error surfaced to the model to correct. Bounded by max_steps
+        # like any other loop, since each correction costs a step.
+        #
+        # A violation of anything else — a policy cap actually exceeded, a
+        # real loop — still ends the run, because continuing there is the
+        # unsafe direction.
+        if any(
+            decide(m, profile) == "BLOCK"
+            for m in matches
+            if profile.considers(m.rule) and m.rule != "schema_invalid"
+        ):
+            seq = next_seq + len(events)
             await self._append(
                 run_id,
-                seq,
+                next_seq,
+                *events,
+                RunFailed(
+                    seq=seq,
+                    created_at=_now(),
+                    reason="guardrail_block",
+                    detail=f"blocked before executing {tool_call.name}",
+                ),
+            )
+            return
+
+        try:
+            arguments = tool_obj.validate_arguments(tool_call.arguments).model_dump()
+        except ValidationError as exc:
+            # Under every profile, "off" included: with no usable
+            # arguments there is nothing to call the function with.
+            seq = next_seq + len(events)
+            await self._append(
+                run_id, next_seq, *events, refused(seq, f"invalid arguments: {exc}")
+            )
+            return
+
+        # L4 escalation — N guardrail hits this run so far → force human
+        # review regardless of what the tool's own requires_approval
+        # predicate says. Reuses the exact same ApprovalRequested/grant/
+        # deny machinery as an ordinary approval, since a real tool call
+        # is already in context here.
+        escalation_match = detect_escalation(
+            state,
+            threshold=profile.escalation_threshold,
+            count_routine=profile.escalate_on_routine_hits,
+        )
+        approval_reason: str | None = None
+        if escalation_match is not None:
+            escalation_events, action = self._guardrail_events(
+                run_id,
+                next_seq + len(events),
+                "L4_run_level",
+                state.step,
+                [escalation_match],
+                profile,
+            )
+            events += escalation_events
+            if action == "ESCALATE":
+                approval_reason = "this run has triggered too many guardrails to act unreviewed"
+
+        try:
+            if tool_obj.requires_approval(arguments):
+                approval_reason = f"{tool_call.name} requires approval for these arguments"
+        except Exception as exc:
+            # A rule that cannot answer is not a rule that said no.
+            logger.exception("approval rule for %s raised on run %s", tool_call.name, run_id)
+            approval_reason = (
+                f"the approval rule for {tool_call.name} failed ({_describe_error(exc)}), "
+                f"so a human has to decide"
+            )
+
+        seq = next_seq + len(events)
+        if approval_reason is not None and not already_approved:
+            await self._append(
+                run_id,
+                next_seq,
+                *events,
                 ApprovalRequested(
                     seq=seq,
-                    created_at=now,
+                    created_at=_now(),
                     step=state.step,
                     tool=tool_call.name,
                     arguments=tool_call.arguments,
-                    reason=f"{tool_call.name} requires approval for these arguments",
+                    reason=approval_reason,
                     tool_call_id=tool_call.id,
                 ),
             )
             return
 
-        key = idempotency_key(run_id, seq, tool_call.name, tool_call.arguments)
-        self._requested_this_run.add(seq)
-        await self._append(
+        # A repeat of a call whose outcome was never learned keeps that
+        # call's key: see UnresolvedCall.
+        key = next(
+            (
+                call.idempotency_key
+                for call in state.unresolved_calls
+                if call.tool == tool_call.name and call.arguments == tool_call.arguments
+            ),
+            None,
+        ) or idempotency_key(run_id, seq, tool_call.name, tool_call.arguments)
+        if await self._append(
             run_id,
-            seq,
+            next_seq,
+            *events,
             ToolCallRequested(
                 seq=seq,
-                created_at=now,
+                created_at=_now(),
                 step=state.step,
                 tool=tool_call.name,
                 arguments=tool_call.arguments,
                 idempotency_key=key,
-                requires_approval=False,
+                requires_approval=approval_reason is not None,
+                approved_by_seq=state.approved_by_seq if already_approved else None,
                 tool_call_id=tool_call.id,
             ),
-        )
+        ):
+            requested.add(seq)
 
     async def _reconcile(
-        self, run_id: UUID, next_seq: int, now: datetime, state: RunState, recovered: bool
+        self, run_id: UUID, next_seq: int, state: RunState, recovered: bool
     ) -> None:
         op = state.in_flight
         assert op is not None
+        if op.kind == "llm":
+            await self._reconcile_llm(run_id, next_seq, state, op)
+        else:
+            await self._reconcile_tool(run_id, next_seq, state, op, recovered)
+
+    async def _reconcile_llm(
+        self, run_id: UUID, next_seq: int, state: RunState, op: InFlightOp
+    ) -> None:
+        profile = get_profile(state.guardrail_profile)
+        vault = PIIVault()
+        messages = self._sanitize_for_llm(state.messages, profile, vault)
+        if self._max_context_tokens is not None:
+            messages = fit_context(messages, self._max_context_tokens)
 
         await self._backoff(op.attempts)
-
-        if op.kind == "llm":
-            try:
-                response = await self._llm.call(
-                    self._sanitize_for_llm(state.messages, get_profile(state.guardrail_profile)),
-                    _tool_schemas(self._tools),
-                    state.system_prompt,
-                )
-            except Exception as exc:
-                attempt = op.attempts + 1
-                logger.warning(
-                    "LLM call failed for run %s (attempt %d/%d): %s",
-                    run_id,
-                    attempt,
-                    self._max_llm_attempts,
-                    exc,
-                )
-                await self._append(
-                    run_id,
-                    next_seq,
-                    LLMCallFailed(
-                        seq=next_seq,
-                        created_at=now,
-                        step=op.step,
-                        error=str(exc),
-                        attempt=attempt,
-                    ),
-                )
-                if attempt >= self._max_llm_attempts:
-                    # Nothing to hand back to the model here — the model
-                    # is what's failing. Unlike a tool error, there's no
-                    # other actor left to react, so the run ends.
-                    logger.error(
-                        "LLM call budget exhausted for run %s after %d attempts", run_id, attempt
-                    )
-                    await self._append(
-                        run_id,
-                        next_seq + 1,
-                        RunFailed(
-                            seq=next_seq + 1,
-                            created_at=now,
-                            reason="unrecoverable_error",
-                            detail=f"LLM call failed {attempt} times: {exc}",
-                        ),
-                    )
+        try:
+            response = await self._llm.call(
+                messages, _tool_schemas(self._tools), state.system_prompt
+            )
+        except Exception as exc:
+            attempt = op.attempts + 1
+            error = _describe_error(exc)
+            logger.warning(
+                "LLM call failed for run %s (attempt %d/%d): %s",
+                run_id,
+                attempt,
+                self._max_llm_attempts,
+                error,
+            )
+            failure = LLMCallFailed(
+                seq=next_seq, created_at=_now(), step=op.step, error=error, attempt=attempt
+            )
+            if attempt < self._max_llm_attempts:
+                await self._append(run_id, next_seq, failure)
                 return
+            # Nothing to hand back to the model here — the model is what's
+            # failing. Unlike a tool error, there's no other actor left to
+            # react, so the run ends.
+            logger.error("LLM call budget exhausted for run %s after %d attempts", run_id, attempt)
             await self._append(
                 run_id,
                 next_seq,
-                LLMCallCompleted(
-                    seq=next_seq,
-                    created_at=now,
-                    step=op.step,
-                    content=response.content,
-                    tool_calls=response.tool_calls,
-                    stop_reason=response.stop_reason,
-                    input_tokens=response.input_tokens,
-                    output_tokens=response.output_tokens,
-                    cost_usd=response.cost_usd,
-                    latency_ms=response.latency_ms,
-                    provider_request_id=response.provider_request_id,
+                failure,
+                RunFailed(
+                    seq=next_seq + 1,
+                    created_at=_now(),
+                    reason="unrecoverable_error",
+                    detail=f"LLM call failed {attempt} times: {error}",
                 ),
             )
-        else:
+            return
+
+        # The model only ever saw placeholders, so its reply speaks in
+        # them. Everything downstream (tools, approvers, the final answer)
+        # needs the real values back.
+        await self._append(
+            run_id,
+            next_seq,
+            LLMCallCompleted(
+                seq=next_seq,
+                created_at=_now(),
+                step=op.step,
+                content=vault.restore(response.content) if response.content else response.content,
+                tool_calls=[
+                    call.model_copy(
+                        update={"arguments": _map_leaves(call.arguments, vault.restore)}
+                    )
+                    for call in _with_unique_ids(response.tool_calls, next_seq)
+                ],
+                stop_reason=response.stop_reason,
+                input_tokens=response.input_tokens,
+                output_tokens=response.output_tokens,
+                cost_usd=response.cost_usd,
+                latency_ms=response.latency_ms,
+                provider_request_id=response.provider_request_id,
+                model=response.model,
+            ),
+        )
+
+    async def _reconcile_tool(
+        self, run_id: UUID, next_seq: int, state: RunState, op: InFlightOp, recovered: bool
+    ) -> None:
+        assert op.tool is not None and op.arguments is not None
+        tool_obj = self._tools.get(op.tool)
+        if tool_obj is None:
+            raise MissingToolError(run_id, op.tool)
+
+        def failed(error: str, attempt: int, final_attempt: bool) -> ToolCallFailed:
             assert op.tool is not None and op.arguments is not None
-            tool_obj = self._tools[op.tool]
-            kwargs = dict(op.arguments)
-            if tool_obj.needs_idempotency_key:
-                kwargs["idempotency_key"] = op.idempotency_key
-            start = time.monotonic()
-            try:
-                result = await tool_obj.execute(**kwargs)
-            except Exception as exc:
-                attempt = op.attempts + 1
-                final_attempt = attempt >= self._max_tool_attempts
-                # A tool that raised is genuinely ambiguous: a payments
-                # call that timed out may or may not have gone through.
-                # Retrying reuses op.idempotency_key (the loop re-enters
-                # here with the same in-flight op), so the backend's own
-                # dedup makes a repeat safe. Surfacing to the model
-                # instead would make it issue a fresh call at a new seq,
-                # hence a new key, which nothing would deduplicate — so
-                # the retry is the safer path, not just the kinder one.
-                logger.warning(
-                    "tool %s failed for run %s (attempt %d/%d, final=%s): %s",
-                    op.tool,
-                    run_id,
-                    attempt,
-                    self._max_tool_attempts,
-                    final_attempt,
-                    exc,
-                )
-                await self._append(
-                    run_id,
-                    next_seq,
-                    ToolCallFailed(
-                        seq=next_seq,
-                        created_at=now,
-                        step=op.step,
-                        tool=op.tool,
-                        arguments=op.arguments,
-                        idempotency_key=op.idempotency_key or "",
-                        error=str(exc),
-                        attempt=attempt,
-                        final_attempt=final_attempt,
-                        tool_call_id=op.tool_call_id,
-                    ),
-                )
-                return
-            duration_ms = int((time.monotonic() - start) * 1000)
-            if (
-                self._kill_after_tool_execution_seq is not None
-                and next_seq == self._kill_after_tool_execution_seq
-            ):
-                # The side effect above already happened. Killing here,
-                # before its Completed is recorded, is the exact gap
-                # only the idempotency key protects against.
-                self._maybe_chaos_kill()
-            # From here on the side effect has happened, so everything
-            # below must be able to record that fact. Normalising first
-            # is what makes the rest safe: it is the only step that took
-            # an arbitrary value from someone else's code, and it cannot
-            # raise.
-            recorded_result = normalize_tool_result(result)
-            if recorded_result != result:
-                logger.debug(
-                    "normalised %s result for recording (%s -> dict)",
-                    op.tool,
-                    type(result).__name__,
-                )
-            provider_dedup_hit = bool(recorded_result.get("dedup_hit"))
-
-            # L2 — every tool result is untrusted input. Detection here
-            # drives the audit log and a BLOCK backstop; the actual
-            # protection (PII redaction + untrusted-data delimiting) is
-            # applied unconditionally at the LLM boundary by
-            # _sanitize_for_llm, regardless of whether anything matches
-            # here — so a result nobody flagged is still never sent raw.
-            # json.dumps, not a bare " ".join of the values: joining raw
-            # values with a single space can accidentally weld two
-            # unrelated fields' digits into one run a PII pattern then
-            # matches for real (e.g. a random refund_id ending in digits
-            # right next to amount_inr) — JSON's own quotes/colons/commas
-            # reliably break that adjacency, the same serialization
-            # state.py already uses to build this exact result into a
-            # message.
-            result_text = json.dumps(recorded_result)
-            profile = get_profile(state.guardrail_profile)
-            l2_result = await scan_tool_result(op.tool, result_text)
-            seq, worst = await self._append_guardrail_hits(
-                run_id, next_seq, now, "L2_tool_result", op.step, l2_result.matches, profile
+            return ToolCallFailed(
+                seq=next_seq,
+                created_at=_now(),
+                step=op.step,
+                tool=op.tool,
+                arguments=op.arguments,
+                idempotency_key=op.idempotency_key or "",
+                error=error,
+                attempt=attempt,
+                final_attempt=final_attempt,
+                tool_call_id=op.tool_call_id,
             )
-            if worst == "BLOCK":
-                # The side effect already ran — BLOCK here stops the run
-                # from acting on what might be poisoned data, it can't
-                # undo the tool call itself. This leaves in_flight
-                # dangling with no ToolCallCompleted, a known gap: status
-                # is checked before in_flight at the top of run()'s loop,
-                # so a terminal status always wins regardless.
-                await self._append(
-                    run_id,
-                    seq,
-                    RunFailed(
-                        seq=seq,
-                        created_at=now,
-                        reason="guardrail_block",
-                        detail=f"blocked after {op.tool} returned a flagged result",
-                    ),
-                )
-                return
 
+        attempt = op.attempts + 1
+        try:
+            validated = tool_obj.validate_arguments(op.arguments)
+        except ValidationError as exc:
+            # Validated before it was requested, so the tool's signature
+            # has changed since. Retrying cannot help.
+            await self._append(run_id, next_seq, failed(f"invalid arguments: {exc}", attempt, True))
+            return
+        # Attributes, not model_dump(): a parameter declared as a Pydantic
+        # model has to arrive as that model.
+        kwargs = {name: getattr(validated, name) for name in type(validated).model_fields}
+        if tool_obj.needs_idempotency_key:
+            kwargs["idempotency_key"] = op.idempotency_key
+
+        await self._backoff(op.attempts)
+        start = time.monotonic()
+        try:
+            result = await tool_obj.execute(**kwargs)
+        except Exception as exc:
+            final_attempt = attempt >= self._max_tool_attempts
+            # A tool that raised is genuinely ambiguous: a payments call
+            # that timed out may or may not have gone through. Retrying
+            # reuses op.idempotency_key (the loop re-enters here with the
+            # same in-flight op), so the backend's own dedup makes a
+            # repeat safe. Surfacing to the model straight away would cost
+            # it a step to ask for the same thing again.
+            logger.warning(
+                "tool %s failed for run %s (attempt %d/%d, final=%s): %s",
+                op.tool,
+                run_id,
+                attempt,
+                self._max_tool_attempts,
+                final_attempt,
+                _describe_error(exc),
+            )
+            await self._append(
+                run_id, next_seq, failed(_describe_error(exc), attempt, final_attempt)
+            )
+            return
+        duration_ms = int((time.monotonic() - start) * 1000)
+        if (
+            self._kill_after_tool_execution_seq is not None
+            and next_seq == self._kill_after_tool_execution_seq
+        ):
+            # The side effect above already happened. Killing here,
+            # before its Completed is recorded, is the exact gap
+            # only the idempotency key protects against.
+            self._maybe_chaos_kill()
+        # From here on the side effect has happened, so everything
+        # below must be able to record that fact. Normalising first
+        # is what makes the rest safe: it is the only step that took
+        # an arbitrary value from someone else's code, and it cannot
+        # raise.
+        recorded_result = normalize_tool_result(result)
+
+        # L2 — every tool result is untrusted input. Detection here
+        # drives the audit log and a BLOCK backstop; the actual
+        # protection (redaction + untrusted-data delimiting) is applied
+        # at the LLM boundary by _sanitize_for_llm, regardless of whether
+        # anything matches here.
+        # json.dumps, not a bare " ".join of the values: joining raw
+        # values with a single space can accidentally weld two
+        # unrelated fields' digits into one run a PII pattern then
+        # matches for real (e.g. a random refund_id ending in digits
+        # right next to amount_inr) — JSON's own quotes/colons/commas
+        # reliably break that adjacency, the same serialization
+        # state.py already uses to build this exact result into a
+        # message.
+        profile = get_profile(state.guardrail_profile)
+        l2_result = await scan_tool_result(
+            op.tool, json.dumps(recorded_result), vault=self._vault_for(state, profile)
+        )
+        events, worst = self._guardrail_events(
+            run_id, next_seq, "L2_tool_result", op.step, l2_result.matches, profile
+        )
+        seq = next_seq + len(events)
+        if worst == "BLOCK":
+            # The side effect already ran — BLOCK here stops the run
+            # from acting on what might be poisoned data, it can't
+            # undo the tool call itself. This leaves in_flight
+            # dangling with no ToolCallCompleted, a known gap: status
+            # is checked before in_flight at the top of run()'s loop,
+            # so a terminal status always wins regardless.
             await self._append(
                 run_id,
-                seq,
-                ToolCallCompleted(
+                next_seq,
+                *events,
+                RunFailed(
                     seq=seq,
-                    created_at=now,
-                    step=op.step,
-                    tool=op.tool,
-                    idempotency_key=op.idempotency_key or "",
-                    result=recorded_result,
-                    duration_ms=duration_ms,
-                    recovered=recovered,
-                    provider_dedup_hit=provider_dedup_hit,
-                    tool_call_id=op.tool_call_id,
+                    created_at=_now(),
+                    reason="guardrail_block",
+                    detail=f"blocked after {op.tool} returned a flagged result",
                 ),
             )
+            return
+
+        await self._append(
+            run_id,
+            next_seq,
+            *events,
+            ToolCallCompleted(
+                seq=seq,
+                created_at=_now(),
+                step=op.step,
+                tool=op.tool,
+                idempotency_key=op.idempotency_key or "",
+                result=recorded_result,
+                duration_ms=duration_ms,
+                recovered=recovered,
+                provider_dedup_hit=bool(recorded_result.get("dedup_hit")),
+                tool_call_id=op.tool_call_id,
+            ),
+        )

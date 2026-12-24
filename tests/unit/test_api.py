@@ -160,7 +160,7 @@ def test_approve_clears_pending_approval() -> None:
     _park_on_approval(store, run_id)
 
     client = TestClient(create_app(store))
-    response = client.post(f"/runs/{run_id}/approve", json={"approver": "priya.n"})
+    response = client.post(f"/runs/{run_id}/approve", json={"approver": "priya.n", "approval_seq": 3})
     assert response.status_code == 204
 
     status = client.get(f"/runs/{run_id}").json()
@@ -175,7 +175,7 @@ def test_deny_clears_pending_approval() -> None:
 
     client = TestClient(create_app(store))
     response = client.post(
-        f"/runs/{run_id}/deny", json={"approver": "priya.n", "reason": "refund too large"}
+        f"/runs/{run_id}/deny", json={"approver": "priya.n", "approval_seq": 3, "reason": "refund too large"},
     )
     assert response.status_code == 204
 
@@ -190,7 +190,7 @@ def test_approve_when_not_awaiting_approval_returns_409() -> None:
     asyncio.run(store.append(run_id, 0, _run_started()))
 
     client = TestClient(create_app(store))
-    response = client.post(f"/runs/{run_id}/approve", json={"approver": "priya.n"})
+    response = client.post(f"/runs/{run_id}/approve", json={"approver": "priya.n", "approval_seq": 3})
 
     assert response.status_code == 409
 

@@ -75,6 +75,8 @@ jobs:
             -f db/migrations/001_events_table.sql
           psql -h localhost -U durable_agents -d durable_agents -v ON_ERROR_STOP=1 \
             -f db/migrations/002_refund_ledger.sql
+          psql -h localhost -U durable_agents -d durable_agents -v ON_ERROR_STOP=1 \
+            -f db/migrations/003_worker_poll_indexes.sql
 
       - name: Type check
         run: uv run mypy --strict src tests examples

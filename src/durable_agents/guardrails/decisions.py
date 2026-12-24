@@ -63,6 +63,11 @@ class GuardrailProfile:
     unaffected) — a low-confidence match like a bare "act as" shouldn't
     cost every run a redaction.
     """
+    escalate_on_routine_hits: bool
+    """Whether PII and schema hits count towards escalation_threshold.
+    They are normal in a healthy run, so the default profile leaves them
+    out; the profiles someone picks for extra suspicion count them.
+    """
 
     def considers(self, rule: str) -> bool:
         """Whether a detection of this kind is acted on at all.
@@ -105,6 +110,7 @@ def _profile(
     always_escalate_on_injection: bool = False,
     injection_block_confidence: float | None = None,
     injection_redact_confidence: float = 0.0,
+    escalate_on_routine_hits: bool = True,
 ) -> GuardrailProfile:
     return GuardrailProfile(
         name=name,
@@ -112,17 +118,16 @@ def _profile(
         pii_detection=pii_detection,
         injection_patterns=injection_patterns,
         delimit_tool_results=delimit_tool_results,
-        # Known limitation: the shipped profiles below carry example caps
-        # (issue_refund/amount_inr) that mean nothing to another
-        # consumer. They stay until policy caps have a real configuration
-        # path — emptying them here would silently remove a documented
-        # check rather than make it configurable.
+        # The shipped profiles carry example caps (issue_refund/
+        # amount_inr). A consumer's own go in Runtime(policy_caps=...),
+        # which is merged over these.
         policy_caps=policy_caps if policy_caps is not None else {},
         loop_threshold=loop_threshold,
         escalation_threshold=escalation_threshold,
         always_escalate_on_injection=always_escalate_on_injection,
         injection_block_confidence=injection_block_confidence,
         injection_redact_confidence=injection_redact_confidence,
+        escalate_on_routine_hits=escalate_on_routine_hits,
     )
 
 
@@ -137,10 +142,11 @@ PROFILES: dict[str, GuardrailProfile] = {
         injection_patterns=False,
         delimit_tool_results=False,
     ),
-    # The default. Everything that cannot produce a false positive.
+    # The default. No injection guessing.
     "validation": _profile(
         "validation",
         injection_patterns=False,
+        escalate_on_routine_hits=False,
         policy_caps={"issue_refund": {"amount_inr": 100_000}},
     ),
     "lenient": _profile(

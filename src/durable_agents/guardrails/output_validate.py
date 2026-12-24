@@ -1,12 +1,32 @@
 import json
 from collections.abc import Sequence
+from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from pydantic import ValidationError
 
 from durable_agents.events import ToolCallInvocation
-from durable_agents.guardrails.patterns import DEFAULT_PII_PATTERNS, PIIPattern, scan_pii
+from durable_agents.guardrails.patterns import (
+    DEFAULT_PII_PATTERNS,
+    PIIPattern,
+    PIIVault,
+    scan_pii,
+)
 from durable_agents.guardrails.types import GuardMatch, ScanResult
 from durable_agents.tools.registry import Tool
+
+
+def _exceeds(value: Any, cap: float) -> bool:
+    """Whether value breaks cap, reading a numeric string as its number.
+
+    Anything that cannot be shown to be within the cap counts as over it,
+    NaN included: a limit that ignores what it cannot read is not one.
+    """
+
+    try:
+        return not Decimal(str(value)) <= Decimal(str(cap))
+    except InvalidOperation:
+        return True
 
 
 async def validate_output(
@@ -14,6 +34,7 @@ async def validate_output(
     tools: dict[str, Tool],
     policy_caps: dict[str, dict[str, float]] | None = None,
     pii_patterns: Sequence[PIIPattern] = DEFAULT_PII_PATTERNS,
+    vault: PIIVault | None = None,
 ) -> ScanResult:
     """L3 — runs on what the model asked for, before any tool executes.
 
@@ -38,8 +59,11 @@ async def validate_output(
         )
         return ScanResult(matches=matches, redacted_text="")
 
+    # Caps are judged on what the function would receive, not on the raw
+    # JSON: "500000" is a valid int, and comparing the string let it past.
+    values = tool_call.arguments
     try:
-        tool_obj.args_model.model_validate(tool_call.arguments)
+        values = tool_obj.validate_arguments(tool_call.arguments).model_dump()
     except ValidationError as exc:
         matches.append(
             GuardMatch(
@@ -51,13 +75,13 @@ async def validate_output(
 
     caps = (policy_caps or {}).get(tool_call.name, {})
     for field, cap in caps.items():
-        value = tool_call.arguments.get(field)
-        if isinstance(value, int | float) and value > cap:
+        value = values.get(field)
+        if value is not None and _exceeds(value, cap):
             matches.append(
                 GuardMatch(
                     rule="policy_bounds_exceeded",
                     confidence=1.0,
-                    detail={"tool": tool_call.name, "field": field, "value": value, "cap": cap},
+                    detail={"tool": tool_call.name, "field": field, "value": str(value) if isinstance(value, Decimal) else value, "cap": cap},
                 )
             )
 
@@ -69,7 +93,7 @@ async def validate_output(
     # matches for real — JSON's own quotes/colons/commas reliably break
     # that adjacency (see the identical fix in orchestrator.py's L2 hook).
     arg_text = json.dumps(tool_call.arguments)
-    pii_matches, redacted_text = scan_pii(arg_text, pii_patterns)
+    pii_matches, redacted_text = scan_pii(arg_text, pii_patterns, vault)
     matches.extend(pii_matches)
 
     return ScanResult(matches=matches, redacted_text=redacted_text)

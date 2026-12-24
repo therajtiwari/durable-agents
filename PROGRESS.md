@@ -1083,3 +1083,11 @@ for an approver to look at.
 - Full regression: `mypy --strict` clean (59 files), 146/146 non-live
   tests passing, 2 deselected as designed. Full detail:
   `docs/BUILD_LOG.md` iteration 32.
+
+## 0.2.0 — full review and fixes
+
+A review of the whole package found more than 20 defects that the suite
+did not cover. All are fixed, each with a regression test:
+`tests/unit/test_v0_2_regressions.py` and
+`tests/integration/test_storage_v0_2.py`. `CHANGELOG.md` lists the
+changes and `DECISIONS.md` records the choices behind them.

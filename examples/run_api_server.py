@@ -51,11 +51,13 @@ async def _serve() -> None:
     # loop for the process's entire lifetime.
     await create_schema(DSN)
     store = await PostgresEventStore.connect(DSN)
-    app = create_app(store)
+    # Without a key, only this machine can reach the API (see the host
+    # below), which is all a local demo needs.
+    app = create_app(store, api_key=os.environ.get("DURABLE_AGENTS_API_KEY"))
 
     print("API running at http://localhost:8000")
     print("Interactive docs at http://localhost:8000/docs")
-    config = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
+    config = uvicorn.Config(app, host="127.0.0.1", port=8000, log_level="info")
     await uvicorn.Server(config).serve()
 
 
